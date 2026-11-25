@@ -82,6 +82,7 @@ export interface EqualDailyBatchPartitionResult {
 
 export const DIDNT_RECEIVE_COOLDOWN_HOURS = 48;
 export const SWITCH_OFF_RETRY_HOURS = 48;
+export const RECYCLE_POOL_DAYS = 180; // 6 months
 
 /**
  * Computes the 48-hour cooldown ISO timestamp from a call date.
@@ -89,6 +90,65 @@ export const SWITCH_OFF_RETRY_HOURS = 48;
 export function computeCooldownUntil(callDateIso: string, hours = COOLDOWN_HOURS): string {
   const baseMs = new Date(callDateIso).getTime();
   return new Date(baseMs + hours * 60 * 60 * 1000).toISOString();
+}
+
+/**
+ * Computes the 6-month (180-day) recycle eligibility ISO timestamp for NOT_INTERESTED and NOT_A_SOLAR_COMPANY leads.
+ */
+export function computeRecycleEligibleAt(
+  callDateIso: string,
+  days = RECYCLE_POOL_DAYS
+): string {
+  const baseMs = new Date(callDateIso).getTime();
+  const safeBaseMs = Number.isNaN(baseMs) ? Date.now() : baseMs;
+  return new Date(safeBaseMs + days * 24 * 60 * 60 * 1000).toISOString();
+}
+
+/**
+ * Computes strictly consistent batch counts so that on every batch card:
+ *   `remainingFreshLeads + dialedInBatchToday === totalLeads` (100% invariant).
+ */
+export function computeConsistentBatchCountsPure(
+  batch: Pick<
+    DailyBatchDocument,
+    'batchId' | 'totalLeads' | 'remainingLeads' | 'completedCallsCount' | 'leadIds'
+  >,
+  options?: {
+    liveFreshCount?: number;
+    hasFullLeadsInMemory?: boolean;
+  }
+): { totalLeads: number; remainingFreshLeads: number; dialedInBatch: number } {
+  const rawTotal = Math.max(0, batch.totalLeads ?? batch.leadIds?.length ?? 0);
+  const rawDialed = Math.max(0, batch.completedCallsCount || 0);
+  const liveFresh = options?.liveFreshCount;
+  const hasFullMemory = Boolean(options?.hasFullLeadsInMemory);
+
+  let remaining: number;
+  if (liveFresh !== undefined && hasFullMemory && rawTotal > 0) {
+    remaining = Math.max(0, liveFresh);
+  } else if (typeof batch.remainingLeads === 'number') {
+    remaining = Math.max(0, batch.remainingLeads);
+  } else {
+    remaining = Math.max(0, rawTotal - rawDialed);
+  }
+
+  if (rawTotal >= remaining) {
+    const totalLeads = rawTotal;
+    const dialedInBatch = Math.max(0, totalLeads - remaining);
+    return {
+      totalLeads,
+      remainingFreshLeads: remaining,
+      dialedInBatch,
+    };
+  }
+
+  // If more fresh leads are assigned to this batch than rawTotal recorded, expand total cleanly
+  const totalLeads = remaining + rawDialed;
+  return {
+    totalLeads,
+    remainingFreshLeads: remaining,
+    dialedInBatch: rawDialed,
+  };
 }
 
 /**
@@ -298,6 +358,31 @@ export function autoSweepStaleBatchesAndReleaseLeadsPure(
       };
       releasedLeads.push(revived);
       return revived;
+    }
+
+    // 6-Month Recycling Pool (`NOT_INTERESTED` & `NOT_A_SOLAR_COMPANY`):
+    // Any lead whose `recycleEligibleAt <= now` automatically resets back to `status: 'FRESH'`,
+    // `recycleEligibleAt: null`, `assignedBatchId: null`, preserving historical attempt counters.
+    if (
+      (lead.status === 'NOT_INTERESTED' || lead.status === 'NOT_A_SOLAR_COMPANY') &&
+      Boolean(lead.recycleEligibleAt)
+    ) {
+      const recycleTime = new Date(lead.recycleEligibleAt!).getTime();
+      if (!Number.isNaN(recycleTime) && recycleTime <= nowDate.getTime()) {
+        const recycled: LeadRecord = {
+          ...lead,
+          status: 'FRESH',
+          recycleEligibleAt: null,
+          cooldownUntil: null,
+          nextFollowUpDate: null,
+          assignedBatchId: null,
+          assignedRepEmail: null,
+          assignedRepName: null,
+          updatedAt: nowIso,
+        };
+        releasedLeads.push(recycled);
+        return recycled;
+      }
     }
 
     const isFreshLike = lead.status === 'FRESH' || lead.status === 'REVIVED_FRESH';
@@ -771,6 +856,8 @@ export async function autoSweepStaleBatchesAndGenerateTodayBatchesFirestore(
       freshLeadsSnap,
       didntReceiveSnap,
       switchOffSnap,
+      notInterestedSnap,
+      notSolarSnap,
     ] = await withFirestoreNetworkRetry(
       () =>
         Promise.all([
@@ -788,6 +875,18 @@ export async function autoSweepStaleBatchesAndGenerateTodayBatchesFirestore(
           ),
           getDocs(
             query(collection(db, 'leads'), where('status', '==', 'SWITCH_OFF'))
+          ),
+          getDocs(
+            query(
+              collection(db, 'leads'),
+              where('status', '==', 'NOT_INTERESTED')
+            )
+          ),
+          getDocs(
+            query(
+              collection(db, 'leads'),
+              where('status', '==', 'NOT_A_SOLAR_COMPANY')
+            )
           ),
         ]),
       1500
@@ -855,6 +954,8 @@ export async function autoSweepStaleBatchesAndGenerateTodayBatchesFirestore(
     collectSnap(freshLeadsSnap);
     collectSnap(didntReceiveSnap);
     collectSnap(switchOffSnap);
+    collectSnap(notInterestedSnap);
+    collectSnap(notSolarSnap);
 
     const candidateLeads = Array.from(candidateLeadMap.values());
 
@@ -918,7 +1019,7 @@ export async function autoSweepStaleBatchesAndGenerateTodayBatchesFirestore(
       await wb.commit();
     }
 
-    // 3. Commit updated/re-partitioned FRESH & revived retry leads in 400-op chunks
+    // 3. Commit updated/re-partitioned FRESH, revived retry, & 6-month recycled leads in 400-op chunks
     const originalById = new Map(candidateLeads.map((l) => [l.id, l]));
     const leadsToWrite = partitioned.updatedLeads.filter((l) => {
       const orig = originalById.get(l.id);
@@ -926,6 +1027,7 @@ export async function autoSweepStaleBatchesAndGenerateTodayBatchesFirestore(
       return (
         orig.status !== l.status ||
         orig.cooldownUntil !== l.cooldownUntil ||
+        orig.recycleEligibleAt !== l.recycleEligibleAt ||
         orig.assignedBatchId !== l.assignedBatchId ||
         orig.assignedRepEmail !== l.assignedRepEmail ||
         orig.assignedRepName !== l.assignedRepName
@@ -942,6 +1044,7 @@ export async function autoSweepStaleBatchesAndGenerateTodayBatchesFirestore(
           didntReceiveCount: lead.didntReceiveCount ?? 0,
           switchOffCount: lead.switchOffCount ?? 0,
           cooldownUntil: lead.cooldownUntil ?? null,
+          recycleEligibleAt: lead.recycleEligibleAt ?? null,
           assignedBatchId: lead.assignedBatchId ?? null,
           assignedRepEmail: lead.assignedRepEmail ?? null,
           assignedRepName: lead.assignedRepName ?? null,

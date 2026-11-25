@@ -131,6 +131,14 @@ service cloud.firestore {
     }
 
     // ===============================================================
+    // import_batches/{importBatchId}
+    // Excel/CSV import registry metadata for selective pipeline-protected wipes
+    // ===============================================================
+    match /import_batches/{importBatchId} {
+      allow read, write: if isOwner();
+    }
+
+    // ===============================================================
     // audit_logs/{logId}
     // Immutable append-only compliance & activity audit trail
     // ===============================================================

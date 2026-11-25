@@ -1,7 +1,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { formatSubduedDailyCallsText } from '../components/layout/Header';
-import { partitionFreshLeadsEquallyForActiveRepsPure } from './batchGenerator';
+import {
+  autoSweepStaleBatchesAndReleaseLeadsPure,
+  computeConsistentBatchCountsPure,
+  partitionFreshLeadsEquallyForActiveRepsPure,
+} from './batchGenerator';
 import {
   buildLeadRecordFromSanitizedRowPure,
   extractExcelRowFieldsNormalized,
@@ -11,6 +15,7 @@ import {
   applyCallDispositionUpdatePure,
   computeOwnerAnalyticsPure,
   computeSalesRepAnalyticsPure,
+  resolveFocusedOwnerChartViewPure,
 } from './performanceAnalytics';
 import {
   paginateCallingLeadsPure,
@@ -1689,8 +1694,8 @@ describe('Comprehensive Architecture Fix: 50k+ Lead Performance, Auto-Equal Batc
     assert.equal(deadClosedRes.filteredLeads.length, 1);
     assert.equal(deadClosedRes.filteredLeads[0].id, 'lead-dead-1');
 
-    // 3. Dedicated Rep Priority Tab: 🔥 To-Call Today (TO_CALL_TODAY)
-    // Strictly includes ONLY PROPOSAL_SHARED due and FUTURE_REQUIREMENT due.
+    // 3. Dedicated Rep Priority Tabs: 🔥 To-Call Today (due today) vs ⚠️ Missed to Call (overdue < todayDate)
+    // Overdue PROPOSAL_SHARED / FUTURE_REQUIREMENT leads move strictly out of TO_CALL_TODAY and into MISSED_TO_CALL.
     // NEVER displays DIDNT_RECEIVE, SWITCH_OFF, or FRESH leads—even if their cooldown has expired.
     const toCallTodayRepRes = filterAndSortWorkspaceTableLeadsPure({
       leads: sampleLeads,
@@ -1700,13 +1705,23 @@ describe('Comprehensive Architecture Fix: 50k+ Lead Performance, Auto-Equal Batc
       userEmail: repEmail,
       todayDate,
     });
-    const toCallIds = toCallTodayRepRes.filteredLeads.map((l) => l.id);
-    assert.ok(toCallIds.includes('lead-prop-due'));
-    assert.ok(toCallIds.includes('lead-future-due'));
-    assert.ok(!toCallIds.includes('lead-dr-expired'));
-    assert.ok(!toCallIds.includes('lead-so-active-cooldown'));
-    assert.ok(!toCallIds.includes('lead-prop-not-due'));
-    assert.equal(toCallIds.length, 2);
+    assert.equal(toCallTodayRepRes.filteredLeads.length, 0);
+
+    const missedToCallRepRes = filterAndSortWorkspaceTableLeadsPure({
+      leads: sampleLeads,
+      batches: [batchToday],
+      tab: 'MISSED_TO_CALL',
+      isOwner: false,
+      userEmail: repEmail,
+      todayDate,
+    });
+    const missedIds = missedToCallRepRes.filteredLeads.map((l) => l.id);
+    assert.ok(missedIds.includes('lead-prop-due'));
+    assert.ok(missedIds.includes('lead-future-due'));
+    assert.ok(!missedIds.includes('lead-dr-expired'));
+    assert.ok(!missedIds.includes('lead-so-active-cooldown'));
+    assert.ok(!missedIds.includes('lead-prop-not-due'));
+    assert.equal(missedIds.length, 2);
 
     // 4. Comprehensive Owner Master Lead Table (ALL_LEADS): shows all leads in batch with latest status & attempt history
     const ownerAllBatchLeadsRes = filterAndSortWorkspaceTableLeadsPure({
@@ -2378,5 +2393,423 @@ describe('Comprehensive Architecture Fix: 50k+ Lead Performance, Auto-Equal Batc
     );
 
     clearCloudSyncError();
+  });
+
+  it('34. Comprehensive Workflow, Lifecycle Escalation & Analytics Upgrade: Missed to Call, Warm Lead Protection, Escalation Cadence, 3-Strike Dead Rule, 6-Month Recycle Pool, Batch Math, Split KPIs, Manual Lead Isolation & Chart 03', () => {
+    const rep = {
+      email: 'hastisavani.07@solarithmdesign.com',
+      name: 'Savani Hasti Vijaybhai',
+    };
+    const todayDate = '2026-11-24';
+    const yesterdayDate = '2026-11-23';
+    const tomorrowDate = '2026-11-25';
+    const nowIso = '2026-11-24T06:00:00.000Z';
+
+    // 1. Strict Split: 🔥 To-Call Today vs ⚠️ Missed to Call + Immediate Resolution
+    const leadDueToday: LeadRecord = {
+      ...makeFreshLead(7001),
+      id: 'lead-due-today',
+      status: 'PROPOSAL_SHARED',
+      assignedRepEmail: rep.email,
+      assignedRepName: rep.name,
+      nextFollowUpDate: todayDate,
+    };
+    const leadOverdue: LeadRecord = {
+      ...makeFreshLead(7002),
+      id: 'lead-overdue-yesterday',
+      status: 'PROPOSAL_SHARED',
+      assignedRepEmail: rep.email,
+      assignedRepName: rep.name,
+      nextFollowUpDate: yesterdayDate,
+      proposalFollowUpCount: 0,
+    };
+    const leadFutureTomorrow: LeadRecord = {
+      ...makeFreshLead(7003),
+      id: 'lead-future-tomorrow',
+      status: 'FUTURE_REQUIREMENT',
+      assignedRepEmail: rep.email,
+      assignedRepName: rep.name,
+      nextFollowUpDate: tomorrowDate,
+    };
+
+    const toCallTodayRes = filterAndSortWorkspaceTableLeadsPure({
+      leads: [leadDueToday, leadOverdue, leadFutureTomorrow],
+      batches: [],
+      tab: 'TO_CALL_TODAY',
+      isOwner: false,
+      userEmail: rep.email,
+      todayDate,
+    });
+    assert.deepEqual(
+      toCallTodayRes.filteredLeads.map((l) => l.id),
+      ['lead-due-today']
+    );
+
+    const missedRes = filterAndSortWorkspaceTableLeadsPure({
+      leads: [leadDueToday, leadOverdue, leadFutureTomorrow],
+      batches: [],
+      tab: 'MISSED_TO_CALL',
+      isOwner: false,
+      userEmail: rep.email,
+      todayDate,
+    });
+    assert.deepEqual(
+      missedRes.filteredLeads.map((l) => l.id),
+      ['lead-overdue-yesterday']
+    );
+
+    // 2A. Warm Lead Protection: PROPOSAL_SHARED marked DIDNT_RECEIVE stays PROPOSAL_SHARED (+1d) & leaves MISSED_TO_CALL immediately
+    const warmRetry = applyCallDispositionUpdatePure(leadOverdue, {
+      newStatus: 'DIDNT_RECEIVE',
+      callDate: todayDate,
+      notes: 'No answer on proposal follow-up',
+      actorUser: rep,
+      nowIso,
+    });
+    assert.equal(warmRetry.status, 'PROPOSAL_SHARED');
+    assert.equal(warmRetry.lastWarmSubStatus, 'DIDNT_RECEIVE');
+    assert.equal(warmRetry.cooldownUntil, null);
+    assert.equal(warmRetry.nextFollowUpDate?.slice(0, 10), '2026-11-25');
+
+    const missedAfterResolution = filterAndSortWorkspaceTableLeadsPure({
+      leads: [leadDueToday, warmRetry],
+      batches: [],
+      tab: 'MISSED_TO_CALL',
+      isOwner: false,
+      userEmail: rep.email,
+      todayDate,
+    });
+    assert.equal(missedAfterResolution.filteredLeads.length, 0);
+
+    // 2B. PROPOSAL_SHARED Automated Escalation Cadence: initial (+2d) -> #1 (+3d) -> #2 (+4d) -> #3 (auto FUTURE_REQUIREMENT +30d)
+    const freshLead = makeFreshLead(7010);
+    const propInitial = applyCallDispositionUpdatePure(freshLead, {
+      newStatus: 'PROPOSAL_SHARED',
+      callDate: '2026-11-01',
+      notes: 'Shared initial rooftop solar proposal',
+      actorUser: rep,
+      nowIso: '2026-11-01T06:00:00.000Z',
+    });
+    assert.equal(propInitial.status, 'PROPOSAL_SHARED');
+    assert.equal(propInitial.proposalFollowUpCount, 0);
+    assert.equal(propInitial.nextFollowUpDate?.slice(0, 10), '2026-11-03'); // +2 days
+
+    const propFollowUp1 = applyCallDispositionUpdatePure(propInitial, {
+      newStatus: 'PROPOSAL_SHARED',
+      callDate: '2026-11-03',
+      notes: 'Follow-up #1: reviewing quote',
+      actorUser: rep,
+      nowIso: '2026-11-03T06:00:00.000Z',
+    });
+    assert.equal(propFollowUp1.status, 'PROPOSAL_SHARED');
+    assert.equal(propFollowUp1.proposalFollowUpCount, 1);
+    assert.equal(propFollowUp1.nextFollowUpDate?.slice(0, 10), '2026-11-06'); // +3 days
+
+    const propFollowUp2 = applyCallDispositionUpdatePure(propFollowUp1, {
+      newStatus: 'PROPOSAL_SHARED',
+      callDate: '2026-11-06',
+      notes: 'Follow-up #2: director traveling',
+      actorUser: rep,
+      nowIso: '2026-11-06T06:00:00.000Z',
+    });
+    assert.equal(propFollowUp2.status, 'PROPOSAL_SHARED');
+    assert.equal(propFollowUp2.proposalFollowUpCount, 2);
+    assert.equal(propFollowUp2.nextFollowUpDate?.slice(0, 10), '2026-11-10'); // +4 days
+
+    const propFollowUp3AutoEscalate = applyCallDispositionUpdatePure(propFollowUp2, {
+      newStatus: 'PROPOSAL_SHARED',
+      callDate: '2026-11-10',
+      notes: 'Follow-up #3: no urgency, auto-move to Future Requirement',
+      actorUser: rep,
+      nowIso: '2026-11-10T06:00:00.000Z',
+    });
+    assert.equal(propFollowUp3AutoEscalate.status, 'FUTURE_REQUIREMENT');
+    assert.equal(propFollowUp3AutoEscalate.proposalFollowUpCount, 3);
+    assert.equal(propFollowUp3AutoEscalate.futureFollowUpCount, 0);
+    assert.equal(propFollowUp3AutoEscalate.nextFollowUpDate?.slice(0, 10), '2026-12-10'); // +30 days
+
+    // 2C. FUTURE_REQUIREMENT Warm Protection + 3-Strike Auto-Transition to DEAD_LEAD
+    const futSwitchOff = applyCallDispositionUpdatePure(propFollowUp3AutoEscalate, {
+      newStatus: 'SWITCH_OFF',
+      callDate: '2026-12-10',
+      notes: 'Phone switched off on future follow-up',
+      actorUser: rep,
+      nowIso: '2026-12-10T06:00:00.000Z',
+    });
+    assert.equal(futSwitchOff.status, 'FUTURE_REQUIREMENT');
+    assert.equal(futSwitchOff.lastWarmSubStatus, 'SWITCH_OFF');
+    assert.equal(futSwitchOff.nextFollowUpDate?.slice(0, 10), '2026-12-11');
+
+    const futStrike1 = applyCallDispositionUpdatePure(futSwitchOff, {
+      newStatus: 'FUTURE_REQUIREMENT',
+      callDate: '2026-12-11',
+      notes: 'Still waiting on budget approval (strike 1)',
+      actorUser: rep,
+      nowIso: '2026-12-11T06:00:00.000Z',
+    });
+    assert.equal(futStrike1.status, 'FUTURE_REQUIREMENT');
+    assert.equal(futStrike1.futureFollowUpCount, 1);
+
+    const futStrike2 = applyCallDispositionUpdatePure(futStrike1, {
+      newStatus: 'FUTURE_REQUIREMENT',
+      callDate: '2027-01-10',
+      notes: 'Deferred again (strike 2)',
+      actorUser: rep,
+      nowIso: '2027-01-10T06:00:00.000Z',
+    });
+    assert.equal(futStrike2.status, 'FUTURE_REQUIREMENT');
+    assert.equal(futStrike2.futureFollowUpCount, 2);
+
+    const futStrike3Dead = applyCallDispositionUpdatePure(futStrike2, {
+      newStatus: 'FUTURE_REQUIREMENT',
+      callDate: '2027-02-09',
+      notes: '3rd strike -> Dead Lead',
+      actorUser: rep,
+      nowIso: '2027-02-09T06:00:00.000Z',
+    });
+    assert.equal(futStrike3Dead.status, 'DEAD_LEAD');
+    assert.equal(futStrike3Dead.futureFollowUpCount, 3);
+    assert.equal(futStrike3Dead.nextFollowUpDate, null);
+
+    // 3. 6-Month (180-Day) Recycling Pool for NOT_INTERESTED & NOT_A_SOLAR_COMPANY
+    const notInterestedLead = applyCallDispositionUpdatePure(makeFreshLead(7020), {
+      newStatus: 'NOT_INTERESTED',
+      callDate: '2026-05-01',
+      notes: 'Not interested right now',
+      actorUser: rep,
+      nowIso: '2026-05-01T06:00:00.000Z',
+    });
+    assert.ok(notInterestedLead.recycleEligibleAt, 'Expected recycleEligibleAt to be stamped');
+    const daysDiff = Math.round(
+      (new Date(notInterestedLead.recycleEligibleAt!).getTime() -
+        new Date('2026-05-01T06:00:00.000Z').getTime()) /
+        (24 * 60 * 60 * 1000)
+    );
+    assert.equal(daysDiff, 180);
+
+    // Before 180 days: stays NOT_INTERESTED
+    const before180Sweep = autoSweepStaleBatchesAndReleaseLeadsPure(
+      [notInterestedLead],
+      [],
+      '2026-09-01',
+      '2026-09-01T06:00:00.000Z'
+    );
+    assert.equal(before180Sweep.sweptLeads[0].status, 'NOT_INTERESTED');
+
+    // After 180 days: auto-recycles to FRESH preserving historical callAttempts
+    const after180Sweep = autoSweepStaleBatchesAndReleaseLeadsPure(
+      [notInterestedLead],
+      [],
+      '2026-11-24',
+      '2026-11-24T06:00:00.000Z'
+    );
+    const recycled = after180Sweep.sweptLeads[0];
+    assert.equal(recycled.status, 'FRESH');
+    assert.equal(recycled.recycleEligibleAt, null);
+    assert.equal(recycled.assignedBatchId, null);
+    assert.equal(recycled.callAttempts, 1);
+
+    // 4. Batch Card Total vs Remaining Math Invariant (remainingFreshLeads + dialedInBatch === totalLeads)
+    const consistentCounts = computeConsistentBatchCountsPure(
+      {
+        batchId: 'BATCH_2026_11_24_01',
+        batchNumber: 1,
+        date: todayDate,
+        totalLeads: 1564,
+        completedCallsCount: 41,
+        remainingLeads: 1500, // deliberately drifted metadata
+        status: 'IN_PROGRESS',
+        claimedByEmail: rep.email,
+        claimedByName: rep.name,
+        claimedAt: nowIso,
+        leadIds: [],
+        createdAt: nowIso,
+      },
+      { liveFreshCount: 1523, hasFullLeadsInMemory: true }
+    );
+    assert.equal(consistentCounts.totalLeads, 1564);
+    assert.equal(consistentCounts.remainingFreshLeads, 1523);
+    assert.equal(consistentCounts.dialedInBatch, 41);
+    assert.equal(
+      consistentCounts.remainingFreshLeads + consistentCounts.dialedInBatch,
+      consistentCounts.totalLeads
+    );
+
+    // 5. Separated Closed Won (Clients) vs Dead Leads KPIs & Tabs
+    const wonLead: LeadRecord = {
+      ...makeFreshLead(7030),
+      id: 'lead-won-1',
+      status: 'CLOSED_WON',
+      assignedRepEmail: rep.email,
+      lastCalledByEmail: rep.email,
+      lastCalledDate: nowIso,
+      closedWonAt: nowIso,
+      updatedAt: nowIso,
+    };
+    const deadLeadStrict: LeadRecord = {
+      ...makeFreshLead(7031),
+      id: 'lead-dead-strict-1',
+      status: 'DEAD_LEAD',
+      assignedRepEmail: rep.email,
+      lastCalledByEmail: rep.email,
+      lastCalledDate: nowIso,
+      updatedAt: nowIso,
+    };
+    const notSolarLead: LeadRecord = {
+      ...makeFreshLead(7032),
+      id: 'lead-not-solar-1',
+      status: 'NOT_A_SOLAR_COMPANY',
+      assignedRepEmail: rep.email,
+      lastCalledByEmail: rep.email,
+      lastCalledDate: nowIso,
+      updatedAt: nowIso,
+    };
+    const splitMetrics = computeOwnerMetricStripPure(
+      [wonLead, deadLeadStrict, notSolarLead],
+      CANONICAL_NEXUS_EMPLOYEES,
+      [],
+      { preset: 'TODAY' },
+      nowIso
+    );
+    assert.equal(splitMetrics.closedWonClients, 1);
+    assert.equal(splitMetrics.deadLeads, 2);
+
+    const closedWonTab = filterAndSortWorkspaceTableLeadsPure({
+      leads: [wonLead, deadLeadStrict, notSolarLead],
+      batches: [],
+      tab: 'CLOSED_WON',
+      isOwner: true,
+      userEmail: 'owner@solarithmdesign.com',
+      todayDate,
+      dateFilter: { preset: 'TODAY' },
+    });
+    assert.deepEqual(
+      closedWonTab.filteredLeads.map((l) => l.id),
+      ['lead-won-1']
+    );
+
+    const deadLeadsTab = filterAndSortWorkspaceTableLeadsPure({
+      leads: [wonLead, deadLeadStrict, notSolarLead],
+      batches: [],
+      tab: 'DEAD_LEADS',
+      isOwner: true,
+      userEmail: 'owner@solarithmdesign.com',
+      todayDate,
+      dateFilter: { preset: 'TODAY' },
+    });
+    assert.deepEqual(
+      deadLeadsTab.filteredLeads.map((l) => l.id).sort(),
+      ['lead-dead-strict-1', 'lead-not-solar-1']
+    );
+
+    // 7 & 8. Manual + Add Lead Isolation from Batch Dials & Chart 03 (Rep Outreach Effort vs Positive Yield)
+    const batchDialProp: LeadRecord = {
+      ...makeFreshLead(7040),
+      id: 'batch-dial-prop',
+      status: 'PROPOSAL_SHARED',
+      assignedBatchId: 'BATCH_2026_11_24_01',
+      assignedRepEmail: rep.email,
+      assignedRepName: rep.name,
+      lastCalledByEmail: rep.email,
+      lastCalledByName: rep.name,
+      lastCalledDate: nowIso,
+      updatedAt: nowIso,
+      callAttempts: 1,
+    };
+    const batchDialDr: LeadRecord = {
+      ...makeFreshLead(7041),
+      id: 'batch-dial-dr',
+      status: 'DIDNT_RECEIVE',
+      assignedBatchId: 'BATCH_2026_11_24_01',
+      assignedRepEmail: rep.email,
+      assignedRepName: rep.name,
+      lastCalledByEmail: rep.email,
+      lastCalledByName: rep.name,
+      lastCalledDate: nowIso,
+      updatedAt: nowIso,
+      callAttempts: 1,
+      didntReceiveCount: 1,
+    };
+    const manualAddedLead: LeadRecord = {
+      ...makeFreshLead(7042),
+      id: 'manual-added-int',
+      status: 'INTERESTED',
+      source: 'manual',
+      assignedBatchId: null,
+      createdByEmail: rep.email,
+      createdByName: rep.name,
+      assignedRepEmail: rep.email,
+      assignedRepName: rep.name,
+      lastCalledByEmail: rep.email,
+      lastCalledByName: rep.name,
+      lastCalledDate: nowIso,
+      interestedAt: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      callAttempts: 1,
+    };
+
+    // Even if legacy dailyStats has polluted newLeadsAdded = 50, manual count must strictly be 1!
+    const analyticsReport = computeOwnerAnalyticsPure(
+      [batchDialProp, batchDialDr, manualAddedLead],
+      [
+        {
+          email: rep.email,
+          name: rep.name,
+          role: 'SALES',
+          status: 'ACTIVE',
+        },
+      ],
+      { preset: 'TODAY' },
+      nowIso,
+      [
+        {
+          id: `${todayDate}_${rep.email}`,
+          date: todayDate,
+          repEmail: rep.email,
+          repName: rep.name,
+          callsDialed: 3,
+          newLeadsAdded: 50, // legacy polluted counter must NOT override manual-only calculation
+          proposalsShared: 1,
+          interestedGenerated: 1,
+          convertedToClientsWon: 0,
+          updatedAt: nowIso,
+        },
+      ]
+    );
+    const repRow = analyticsReport.scorecardRows.find((r) => r.repEmail === rep.email)!;
+    assert.equal(repRow.newLeadsAdded, 1, 'New Leads Added must strictly count manual + Add Lead entries only');
+    assert.equal(repRow.callsDialed, 3);
+    assert.equal(repRow.proposalsShared, 1);
+    assert.equal(repRow.interestedGenerated, 1);
+
+    const effortPoint = analyticsReport.repEffortVsYieldByRep.find(
+      (p) => p.repEmail === rep.email
+    )!;
+    assert.equal(effortPoint.batchCallsDialed, 3);
+    assert.equal(effortPoint.positiveOutcomes, 2); // 1 Proposal + 1 Interested
+    assert.equal(effortPoint.unreachableCount, 1); // 1 Didn't Receive
+    assert.equal(Number(effortPoint.unreachableRatePct.toFixed(1)), 33.3);
+
+    const focusedChart = resolveFocusedOwnerChartViewPure(analyticsReport, {
+      focusMode: 'ALL_TEAM',
+      customSelectedEmails: [],
+      isolatedRepEmail: null,
+      leads: [batchDialProp, batchDialDr, manualAddedLead],
+    });
+    const allTeamPoint = focusedChart.focusedRepEffortVsYield.find(
+      (p) => p.repEmail === rep.email
+    )!;
+    assert.ok(allTeamPoint);
+    assert.equal(allTeamPoint.positiveOutcomes, 2);
+
+    const isolatedChart = resolveFocusedOwnerChartViewPure(analyticsReport, {
+      focusMode: 'TOP_5',
+      customSelectedEmails: [],
+      isolatedRepEmail: rep.email,
+      leads: [batchDialProp, batchDialDr, manualAddedLead],
+    });
+    assert.equal(isolatedChart.focusedRepEffortVsYield.length, 1);
+    assert.equal(isolatedChart.focusedRepEffortVsYield[0].repEmail, rep.email);
   });
 });

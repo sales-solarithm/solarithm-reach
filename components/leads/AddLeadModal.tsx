@@ -10,28 +10,32 @@ import {
   MapPin,
   Mail,
   Plus,
-  Flame,
+  ShieldAlert,
   UserCheck,
   Clock,
+  ExternalLink,
+  RefreshCw,
 } from 'lucide-react';
-import { LeadRecord, LeadStatus } from '@/lib/types';
+import { BatchRecord, LeadRecord, LeadStatus } from '@/lib/types';
 import { normalizeCompanyName, sanitizePhoneNumber } from '@/lib/phoneSanitizer';
 import {
   SingleLeadDuplicateMatch,
   applyClaimOrUpdateExistingLeadPure,
-  applyHotClientCrossRepEscalationPure,
   checkSingleLeadDuplicateInFirestore,
   checkSingleLeadDuplicatePure,
-  classifyLeadCollisionScenarioPure,
   computeOperationalDatesForStatus,
+  evaluateDuplicateOwnershipRulePure,
+  formatLeadStatusDisplayLabel,
 } from '@/lib/leadStore';
 import { sanitizeFirestorePayload } from '@/lib/firestoreSanitizer';
 import { formatRepName } from '@/lib/utils';
+import { getTodayIstDateString } from '@/types/batch';
 
 interface AddLeadModalProps {
   isOpen: boolean;
   onClose: () => void;
   existingLeads: LeadRecord[];
+  batches?: BatchRecord[];
   isOwnerTier?: boolean;
   currentUser?: {
     email: string;
@@ -41,6 +45,7 @@ interface AddLeadModalProps {
     isSalesTier?: boolean;
   } | null;
   onCreateLead: (lead: LeadRecord, isOverwrite?: boolean) => void;
+  onOpenExistingLeadInDrawer?: (lead: LeadRecord) => void;
 }
 
 const INITIAL_STATUS_OPTIONS: { value: LeadStatus; label: string }[] = [
@@ -50,7 +55,7 @@ const INITIAL_STATUS_OPTIONS: { value: LeadStatus; label: string }[] = [
   { value: 'FUTURE_REQUIREMENT', label: 'FUTURE_REQUIREMENT (+30d Follow-Up)' },
   { value: 'NOT_INTERESTED', label: 'NOT_INTERESTED' },
   { value: 'DIDNT_RECEIVE', label: 'DIDNT_RECEIVE (+48h Cooldown)' },
-  { value: 'SWITCH_OFF', label: 'SWITCH_OFF' },
+  { value: 'SWITCH_OFF', label: 'SWITCH_OFF (+48h Cooldown)' },
   { value: 'NOT_A_SOLAR_COMPANY', label: 'NOT_A_SOLAR_COMPANY' },
 ];
 
@@ -58,9 +63,11 @@ export function AddLeadModal({
   isOpen,
   onClose,
   existingLeads,
+  batches = [],
   isOwnerTier = true,
   currentUser = null,
   onCreateLead,
+  onOpenExistingLeadInDrawer,
 }: AddLeadModalProps) {
   const [companyName, setCompanyName] = useState('');
   const [phoneInput, setPhoneInput] = useState('');
@@ -72,10 +79,16 @@ export function AddLeadModal({
     isOwnerTier ? 'FRESH' : 'PROPOSAL_SHARED'
   );
   const [notesVal, setNotesVal] = useState('');
-  const [urgentHandoverNote, setUrgentHandoverNote] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
+  const [isCheckingDuplicate, setIsCheckingDuplicate] = useState(false);
   const [firestoreBlurDuplicate, setFirestoreBlurDuplicate] =
     useState<SingleLeadDuplicateMatch | null>(null);
+
+  // Scoped to the currently matched duplicate lead ID so switching duplicates resets cleanly without useEffect setState
+  const [claimStatusSelection, setClaimStatusSelection] = useState<{
+    leadId: string;
+    status: LeadStatus | '';
+  }>({ leadId: '', status: '' });
 
   const sanitizedPrimary = useMemo(() => sanitizePhoneNumber(phoneInput), [phoneInput]);
   const sanitizedAlt = useMemo(
@@ -89,7 +102,7 @@ export function AddLeadModal({
   const formattedAlt = sanitizedAlt?.isValid ? sanitizedAlt.formatted : null;
   const trimmedCompany = companyName.trim();
 
-  // Real-time in-memory duplicate check
+  // Real-time in-memory duplicate check on normalized phone (last 10 digits) or normalized company name
   const localDuplicateMatch = useMemo(() => {
     return checkSingleLeadDuplicatePure(
       {
@@ -111,36 +124,56 @@ export function AddLeadModal({
   ]);
 
   const activeDuplicateMatch = firestoreBlurDuplicate || localDuplicateMatch;
+  const activeDuplicateLeadId = activeDuplicateMatch?.lead.id || '';
 
-  const collisionScenario = useMemo(() => {
+  const selectedClaimStatus: LeadStatus | '' =
+    claimStatusSelection.leadId === activeDuplicateLeadId
+      ? claimStatusSelection.status
+      : '';
+
+  const duplicateEvaluation = useMemo(() => {
     if (!activeDuplicateMatch) return null;
-    return classifyLeadCollisionScenarioPure(
-      activeDuplicateMatch.lead,
-      currentUser?.email || null
-    );
-  }, [activeDuplicateMatch, currentUser?.email]);
+    return evaluateDuplicateOwnershipRulePure({
+      existingLead: activeDuplicateMatch.lead,
+      currentUser: currentUser
+        ? {
+            email: currentUser.email,
+            name: currentUser.name,
+            isOwnerTier: currentUser.isOwnerTier ?? isOwnerTier,
+          }
+        : null,
+      batches,
+      todayDate: getTodayIstDateString(),
+    });
+  }, [activeDuplicateMatch, currentUser, isOwnerTier, batches]);
 
   /**
-   * Firestore duplicate query helper triggered both on 300ms debounce (once 10 digits or 3+ company chars are reached)
-   * and on input blur.
+   * Live Firestore duplicate lookup against reachDb/leads triggered on 300ms debounce,
+   * input blur, and strictly awaited before any new lead creation.
    */
-  const handleInputBlurDuplicateCheck = useCallback(async () => {
+  const runFirestoreDuplicateCheck = useCallback(async (): Promise<SingleLeadDuplicateMatch | null> => {
     if (!cleanPrimary10 && !cleanAlt10 && trimmedCompany.length < 3) {
       setFirestoreBlurDuplicate(null);
-      return;
+      return null;
     }
 
-    const match = await checkSingleLeadDuplicateInFirestore(
-      {
-        companyName: trimmedCompany,
-        cleanedPrimaryPhone: cleanPrimary10,
-        formattedPrimaryPhone: formattedPrimary,
-        cleanedAltPhone: cleanAlt10,
-        formattedAltPhone: formattedAlt,
-      },
-      existingLeads
-    );
-    setFirestoreBlurDuplicate(match);
+    setIsCheckingDuplicate(true);
+    try {
+      const match = await checkSingleLeadDuplicateInFirestore(
+        {
+          companyName: trimmedCompany,
+          cleanedPrimaryPhone: cleanPrimary10,
+          formattedPrimaryPhone: formattedPrimary,
+          cleanedAltPhone: cleanAlt10,
+          formattedAltPhone: formattedAlt,
+        },
+        existingLeads
+      );
+      setFirestoreBlurDuplicate(match);
+      return match;
+    } finally {
+      setIsCheckingDuplicate(false);
+    }
   }, [
     cleanPrimary10,
     cleanAlt10,
@@ -150,7 +183,7 @@ export function AddLeadModal({
     existingLeads,
   ]);
 
-  // Debounced (300ms) real-time duplicate detection once 10 normalized phone digits or company name are entered
+  // Debounced (300ms) live duplicate check against reachDb/leads
   useEffect(() => {
     if (!isOpen) return;
     if (!cleanPrimary10 && !cleanAlt10 && trimmedCompany.length < 3) {
@@ -158,11 +191,11 @@ export function AddLeadModal({
     }
 
     const timer = setTimeout(() => {
-      void handleInputBlurDuplicateCheck();
+      void runFirestoreDuplicateCheck();
     }, 300);
 
     return () => clearTimeout(timer);
-  }, [isOpen, cleanPrimary10, cleanAlt10, trimmedCompany, handleInputBlurDuplicateCheck]);
+  }, [isOpen, cleanPrimary10, cleanAlt10, trimmedCompany, runFirestoreDuplicateCheck]);
 
   if (!isOpen) return null;
 
@@ -175,30 +208,61 @@ export function AddLeadModal({
     setEmailVal('');
     setInitialStatus(isOwnerTier ? 'FRESH' : 'PROPOSAL_SHARED');
     setNotesVal('');
-    setUrgentHandoverNote('');
     setFormError(null);
     setFirestoreBlurDuplicate(null);
+    setClaimStatusSelection({ leadId: '', status: '' });
     onClose();
   };
 
-  // Scenario A & Scenario B Handler: Claim or Update Existing Lead
-  const handleClaimOrUpdateExisting = () => {
-    setFormError(null);
+  // Case A (Same Rep / Owner): Open existing lead directly in Call Update Drawer without creating a duplicate
+  const handleOpenExistingInDrawer = () => {
     if (!activeDuplicateMatch) return;
+    const targetLead = activeDuplicateMatch.lead;
+    resetAndClose();
+    if (onOpenExistingLeadInDrawer) {
+      onOpenExistingLeadInDrawer(targetLead);
+    }
+  };
+
+  // Case B (DIDNT_RECEIVE / SWITCH_OFF) & Case C (Unassigned FRESH / Dead Revival):
+  // Claim & update existing reachDb document in place — never create a duplicate.
+  const handleClaimExistingLead = (openDrawerAfterClaim = false) => {
+    setFormError(null);
+    if (!activeDuplicateMatch || !duplicateEvaluation) return;
+
+    if (!duplicateEvaluation.canClaim) {
+      setFormError(duplicateEvaluation.bannerMessage);
+      return;
+    }
+
+    const chosenStatus = selectedClaimStatus;
+    if (
+      !chosenStatus ||
+      !duplicateEvaluation.allowedClaimStatuses.includes(chosenStatus)
+    ) {
+      setFormError(
+        duplicateEvaluation.kind === 'CASE_C_DEAD_REQUIRES_ACTIVE_STATUS'
+          ? 'Please select a new active status (Proposal Shared, Interested, Future Requirement, or Not a Solar Company) before claiming.'
+          : 'Please select a new call status before claiming this lead.'
+      );
+      return;
+    }
 
     const actorUser = {
-      email: currentUser?.email ? currentUser.email.toLowerCase().trim() : 'owner@solarithmdesign.com',
-      name: currentUser?.name ? currentUser.name.split(' (')[0].trim() : 'Solarithm Member',
+      email: currentUser?.email
+        ? currentUser.email.toLowerCase().trim()
+        : 'owner@solarithmdesign.com',
+      name: currentUser?.name
+        ? currentUser.name.split(' (')[0].trim()
+        : 'Solarithm Member',
     };
 
-    const targetStatus: LeadStatus =
-      collisionScenario === 'SCENARIO_A_UNCLAIMED_OR_COLD' && initialStatus === 'FRESH'
-        ? 'PROPOSAL_SHARED'
-        : initialStatus;
+    const isClaimingUnreachable =
+      duplicateEvaluation.kind === 'CASE_B_CLAIMABLE_UNREACHABLE';
 
     const updatedLead = sanitizeFirestorePayload(
       applyClaimOrUpdateExistingLeadPure(activeDuplicateMatch.lead, {
-        newStatus: targetStatus,
+        newStatus: chosenStatus,
         currentUser: actorUser,
         noteText: notesVal,
         altNumber: cleanAlt10,
@@ -206,63 +270,21 @@ export function AddLeadModal({
         city: cityVal.trim() || undefined,
         email: emailVal.trim() || undefined,
         nowIso: new Date().toISOString(),
+        clearCooldown: isClaimingUnreachable || chosenStatus !== 'DIDNT_RECEIVE' && chosenStatus !== 'SWITCH_OFF',
       })
     );
 
     onCreateLead(updatedLead, true);
     resetAndClose();
-  };
 
-  // Scenario C Handler: Hot Client / Ready to Give Project Now Escalation
-  const handleEscalateHotClient = () => {
-    setFormError(null);
-    if (!activeDuplicateMatch) return;
-
-    if (!urgentHandoverNote.trim()) {
-      setFormError(
-        'Urgent Handover Note is mandatory. Please specify what the client committed to right now.'
-      );
-      return;
-    }
-
-    const actorUser = {
-      email: currentUser?.email ? currentUser.email.toLowerCase().trim() : 'sales@solarithmdesign.com',
-      name: currentUser?.name ? currentUser.name.split(' (')[0].trim() : 'Sales Rep',
-    };
-
-    try {
-      const escalatedLead = sanitizeFirestorePayload(
-        applyHotClientCrossRepEscalationPure(activeDuplicateMatch.lead, {
-          escalatingUser: actorUser,
-          urgentHandoverNote,
-          altNumber: cleanAlt10,
-          state: stateVal.trim() || undefined,
-          city: cityVal.trim() || undefined,
-          email: emailVal.trim() || undefined,
-          nowIso: new Date().toISOString(),
-        })
-      );
-
-      onCreateLead(escalatedLead, true);
-      resetAndClose();
-    } catch (err) {
-      setFormError(
-        err instanceof Error ? err.message : 'Unable to escalate lead.'
-      );
+    if (openDrawerAfterClaim && onOpenExistingLeadInDrawer) {
+      onOpenExistingLeadInDrawer(updatedLead);
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
-
-    // 1.2 Strict Duplicate Prohibition: NEVER create a second duplicate document in Firestore
-    if (activeDuplicateMatch) {
-      setFormError(
-        'Duplicate lead creation is strictly prohibited. Please use the Existing Lead Collision resolution options above.'
-      );
-      return;
-    }
 
     if (!trimmedCompany) {
       setFormError('Company Name is mandatory.');
@@ -281,23 +303,31 @@ export function AddLeadModal({
       return;
     }
 
-    const nowIso = new Date().toISOString();
-    const isAddedBySalesRep = Boolean(
-      currentUser && (!isOwnerTier || currentUser.isSalesTier)
-    );
+    // Strict duplicate check against reachDb/leads before creating any document
+    const liveMatch = activeDuplicateMatch || (await runFirestoreDuplicateCheck());
+    if (liveMatch) {
+      setFormError(
+        'Existing lead detected in Solarithm Reach. Duplicate creation is strictly blocked — review the ownership notice above.'
+      );
+      return;
+    }
 
-    const creatorEmail = currentUser?.email ? currentUser.email.toLowerCase().trim() : null;
-    const creatorName = currentUser?.name ? currentUser.name.split(' (')[0].trim() : null;
+    const nowIso = new Date().toISOString();
+    const creatorEmail = currentUser?.email
+      ? currentUser.email.toLowerCase().trim()
+      : null;
+    const rawCreatorName = currentUser?.name
+      ? currentUser.name.split(' (')[0].trim()
+      : null;
+    const shortCreatorName = rawCreatorName ? formatRepName(rawCreatorName) : null;
     const creatorRole: 'OWNER' | 'SALES' | null = currentUser
       ? isOwnerTier
         ? 'OWNER'
         : 'SALES'
       : null;
 
-    const { cooldownUntil, nextFollowUpDate } = computeOperationalDatesForStatus(
-      initialStatus,
-      nowIso
-    );
+    const { cooldownUntil, nextFollowUpDate, recycleEligibleAt } =
+      computeOperationalDatesForStatus(initialStatus, nowIso);
 
     const newLead: LeadRecord = sanitizeFirestorePayload({
       id: `lead-${Date.now()}`,
@@ -311,19 +341,22 @@ export function AddLeadModal({
       email: emailVal.trim() || null,
       status: initialStatus,
       assignedBatchId: null,
-      assignedRepEmail: isAddedBySalesRep ? creatorEmail : null,
-      assignedRepName: isAddedBySalesRep ? creatorName : null,
+      repEmail: creatorEmail,
+      assignedRepEmail: creatorEmail,
+      assignedRepName: shortCreatorName,
+      lastCalledBy: shortCreatorName,
       source: 'manual',
       createdByEmail: creatorEmail,
-      createdByName: creatorName,
+      createdByName: shortCreatorName,
       createdByRole: creatorRole,
       callAttempts: initialStatus === 'FRESH' ? 0 : 1,
       callCount: initialStatus === 'FRESH' ? 0 : 1,
       didntReceiveCount: initialStatus === 'DIDNT_RECEIVE' ? 1 : 0,
       switchOffCount: initialStatus === 'SWITCH_OFF' ? 1 : 0,
+      lastCalled: initialStatus === 'FRESH' ? null : nowIso,
       lastCalledDate: initialStatus === 'FRESH' ? null : nowIso,
       lastCalledByEmail: initialStatus === 'FRESH' ? null : creatorEmail,
-      lastCalledByName: initialStatus === 'FRESH' ? null : creatorName,
+      lastCalledByName: initialStatus === 'FRESH' ? null : shortCreatorName,
       interestedAt:
         initialStatus === 'INTERESTED' || initialStatus === 'CLOSED_WON'
           ? nowIso
@@ -331,6 +364,7 @@ export function AddLeadModal({
       closedWonAt: initialStatus === 'CLOSED_WON' ? nowIso : null,
       cooldownUntil,
       nextFollowUpDate,
+      recycleEligibleAt,
       createdAt: nowIso,
       updatedAt: nowIso,
       notes: notesVal.trim() || 'Manually added via Single Lead Ingestion.',
@@ -341,7 +375,7 @@ export function AddLeadModal({
                 id: `log-${Date.now()}`,
                 timestamp: nowIso,
                 repEmail: creatorEmail,
-                repName: creatorName || 'Sales Rep',
+                repName: shortCreatorName || 'Sales Rep',
                 previousStatus: 'FRESH',
                 newStatus: initialStatus,
                 note: notesVal.trim() || 'Initial status set when adding lead',
@@ -355,12 +389,43 @@ export function AddLeadModal({
   };
 
   const existingCollisionLead = activeDuplicateMatch?.lead || null;
-  const assignedRepLabel = existingCollisionLead?.assignedRepName
-    ? formatRepName(existingCollisionLead.assignedRepName)
-    : existingCollisionLead?.assignedRepEmail || 'Unassigned / Global Pool';
-  const lastCalledLabel = existingCollisionLead?.lastCalledDate
-    ? existingCollisionLead.lastCalledDate.slice(0, 10)
-    : 'Never';
+  const lastCalledRaw =
+    existingCollisionLead?.lastCalled || existingCollisionLead?.lastCalledDate || null;
+  const lastCalledLabel = lastCalledRaw ? lastCalledRaw.slice(0, 10) : 'Never';
+
+  const isHardBlocked = Boolean(
+    duplicateEvaluation &&
+      !duplicateEvaluation.canClaim &&
+      !duplicateEvaluation.canOpenExistingDrawer
+  );
+
+  const toneStyles =
+    duplicateEvaluation?.bannerTone === 'red'
+      ? {
+          card: 'bg-red-500/[0.08] border-red-500/40',
+          divider: 'border-red-500/20',
+          badge: 'border-red-500/40 bg-red-500/15 text-red-700 dark:text-red-300',
+          icon: 'text-red-500',
+          banner:
+            'bg-red-500/10 border-red-500/35 text-red-700 dark:text-red-300',
+        }
+      : duplicateEvaluation?.bannerTone === 'blue'
+      ? {
+          card: 'bg-blue-500/[0.07] border-blue-500/35',
+          divider: 'border-blue-500/20',
+          badge: 'border-blue-500/40 bg-blue-500/15 text-blue-700 dark:text-blue-300',
+          icon: 'text-blue-500',
+          banner:
+            'bg-blue-500/10 border-blue-500/30 text-blue-800 dark:text-blue-200',
+        }
+      : {
+          card: 'bg-amber-500/[0.08] border-amber-500/35',
+          divider: 'border-amber-500/20',
+          badge: 'border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-300',
+          icon: 'text-amber-500',
+          banner:
+            'bg-amber-500/10 border-amber-500/30 text-amber-900 dark:text-amber-200',
+        };
 
   return (
     <div
@@ -380,7 +445,7 @@ export function AddLeadModal({
               Add Single Solar Lead
             </h2>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-              Real-time 10-digit duplicate shield &amp; Hot Client cross-rep escalation
+              Real-time duplicate detection &amp; status-locked ownership protection
             </p>
           </div>
           <button
@@ -394,19 +459,27 @@ export function AddLeadModal({
         </div>
 
         <form
-          onSubmit={handleSubmit}
+          onSubmit={(e) => void handleSubmit(e)}
           className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4 flex flex-col justify-between"
           noValidate
         >
           <div className="space-y-4">
             {/* Mandatory: Company Name */}
             <div>
-              <label
-                htmlFor="single-company-name"
-                className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
-              >
-                Company Name <span className="text-red-500">*</span>
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label
+                  htmlFor="single-company-name"
+                  className="block text-xs font-semibold text-slate-700 dark:text-slate-300"
+                >
+                  Company Name <span className="text-red-500">*</span>
+                </label>
+                {isCheckingDuplicate && (
+                  <span className="text-[10px] font-mono text-slate-400 flex items-center gap-1">
+                    <RefreshCw className="w-3 h-3 animate-spin" />
+                    Checking duplicates...
+                  </span>
+                )}
+              </div>
               <div className="relative">
                 <Building2 className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
@@ -418,8 +491,9 @@ export function AddLeadModal({
                   onChange={(e) => {
                     setCompanyName(e.target.value);
                     setFirestoreBlurDuplicate(null);
+                    if (formError) setFormError(null);
                   }}
-                  onBlur={() => void handleInputBlurDuplicateCheck()}
+                  onBlur={() => void runFirestoreDuplicateCheck()}
                   placeholder="e.g., Surya Kiran Textiles Pvt Ltd"
                   className="w-full pl-9 pr-3 py-2 rounded bg-slate-50 dark:bg-[#0B0D12] border border-slate-200 dark:border-white/10 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#E5B842]"
                 />
@@ -461,13 +535,175 @@ export function AddLeadModal({
                   onChange={(e) => {
                     setPhoneInput(e.target.value);
                     setFirestoreBlurDuplicate(null);
+                    if (formError) setFormError(null);
                   }}
-                  onBlur={() => void handleInputBlurDuplicateCheck()}
-                  placeholder="e.g., +91 98250-11223 or 9825011223.0"
+                  onBlur={() => void runFirestoreDuplicateCheck()}
+                  placeholder="e.g., +91 98250-11223 or 9825011223"
                   className="w-full pl-9 pr-3 py-2 rounded bg-slate-50 dark:bg-[#0B0D12] border border-slate-200 dark:border-white/10 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:border-[#E5B842]"
                 />
               </div>
             </div>
+
+            {/* Duplicate Detection & Status-Locked Ownership Evaluation Panel */}
+            {activeDuplicateMatch && existingCollisionLead && duplicateEvaluation && (
+              <div
+                role="alert"
+                data-testid="existing-lead-collision-card"
+                data-collision-kind={duplicateEvaluation.kind}
+                className={`p-3.5 rounded-xl border text-xs space-y-3 ${toneStyles.card}`}
+              >
+                {/* Header & Existing Lead Status Badge */}
+                <div
+                  className={`flex items-start justify-between gap-2 border-b pb-2.5 ${toneStyles.divider}`}
+                >
+                  <div className="flex items-start gap-2 min-w-0">
+                    {duplicateEvaluation.bannerTone === 'red' ? (
+                      <ShieldAlert
+                        className={`w-4 h-4 shrink-0 mt-0.5 ${toneStyles.icon}`}
+                      />
+                    ) : (
+                      <AlertTriangle
+                        className={`w-4 h-4 shrink-0 mt-0.5 ${toneStyles.icon}`}
+                      />
+                    )}
+                    <div className="min-w-0">
+                      <div className="font-bold text-slate-900 dark:text-white truncate">
+                        Existing Lead Detected: {existingCollisionLead.companyName}
+                      </div>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
+                        {activeDuplicateMatch.reason}
+                      </p>
+                    </div>
+                  </div>
+                  <span
+                    data-testid="collision-lead-status-badge"
+                    className={`px-2 py-0.5 rounded border font-mono text-[10px] font-bold shrink-0 ${toneStyles.badge}`}
+                  >
+                    {duplicateEvaluation.statusDisplayLabel}
+                  </span>
+                </div>
+
+                {/* Metadata Grid: Current Owner & Last Called Date */}
+                <div
+                  className={`grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] font-mono bg-white/70 dark:bg-[#0B0D12]/80 p-2.5 rounded-lg border ${toneStyles.divider}`}
+                >
+                  <div className="flex items-center gap-1.5 text-slate-700 dark:text-slate-300 min-w-0">
+                    <UserCheck className={`w-3.5 h-3.5 shrink-0 ${toneStyles.icon}`} />
+                    <span className="text-slate-500 shrink-0">Owner:</span>
+                    <span
+                      data-testid="collision-assigned-rep"
+                      className="font-semibold text-slate-900 dark:text-white truncate"
+                    >
+                      {duplicateEvaluation.ownerDisplayLabel}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
+                    <Clock className={`w-3.5 h-3.5 shrink-0 ${toneStyles.icon}`} />
+                    <span className="text-slate-500 shrink-0">Last Called:</span>
+                    <span
+                      data-testid="collision-last-called-date"
+                      className="font-semibold text-slate-900 dark:text-white"
+                    >
+                      {lastCalledLabel}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Primary Ownership Rule Banner */}
+                <div
+                  data-testid="collision-ownership-banner"
+                  className={`p-2.5 rounded-lg border text-xs leading-relaxed font-medium ${toneStyles.banner}`}
+                >
+                  {duplicateEvaluation.bannerMessage}
+                </div>
+
+                {/* CASE A (Same Rep / Owner): Open directly in Call Update Drawer */}
+                {duplicateEvaluation.canOpenExistingDrawer && (
+                  <div
+                    data-testid="collision-same-rep-drawer-action"
+                    className="flex justify-end pt-0.5"
+                  >
+                    <button
+                      type="button"
+                      data-testid="open-existing-lead-drawer-btn"
+                      onClick={handleOpenExistingInDrawer}
+                      className="w-full sm:w-auto px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                      <span>Open &amp; Update in Call Update Drawer</span>
+                    </button>
+                  </div>
+                )}
+
+                {/* CASE B (Unreachable) & CASE C (Unassigned FRESH or Dead Lead Revival) */}
+                {duplicateEvaluation.canClaim && (
+                  <div
+                    data-testid="collision-claim-panel"
+                    className="space-y-2.5 pt-0.5"
+                  >
+                    <div>
+                      <label
+                        htmlFor="claim-new-call-status"
+                        className="block text-[11px] font-semibold text-slate-700 dark:text-slate-200 mb-1"
+                      >
+                        {duplicateEvaluation.kind === 'CASE_C_DEAD_REQUIRES_ACTIVE_STATUS'
+                          ? 'Select New Active Status to Claim'
+                          : 'Select New Call Status to Claim'}{' '}
+                        <span className="text-red-500">*</span>
+                      </label>
+                      <select
+                        id="claim-new-call-status"
+                        data-testid="claim-new-status-select"
+                        value={selectedClaimStatus}
+                        onChange={(e) => {
+                          setClaimStatusSelection({
+                            leadId: activeDuplicateLeadId,
+                            status: e.target.value as LeadStatus | '',
+                          });
+                          if (formError) setFormError(null);
+                        }}
+                        className="w-full px-2.5 py-2 rounded-lg bg-white dark:bg-[#0B0D12] border border-slate-300 dark:border-white/15 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:border-[#E5B842]"
+                      >
+                        <option value="">-- Choose new call status --</option>
+                        {duplicateEvaluation.allowedClaimStatuses.map((st) => (
+                          <option key={st} value={st}>
+                            {formatLeadStatusDisplayLabel(st)} ({st})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-end gap-2">
+                      {onOpenExistingLeadInDrawer && (
+                        <button
+                          type="button"
+                          data-testid="claim-and-open-drawer-btn"
+                          disabled={!selectedClaimStatus}
+                          onClick={() => handleClaimExistingLead(true)}
+                          className="px-3 py-2 rounded-lg border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-800 dark:text-amber-300 font-semibold text-xs transition-colors flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                          <span>Claim &amp; Open Drawer</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        data-testid="claim-and-update-existing-lead-btn"
+                        disabled={!selectedClaimStatus}
+                        onClick={() => handleClaimExistingLead(false)}
+                        className="px-3.5 py-2 rounded-lg bg-[#7C6328] hover:bg-[#8F722E] text-white font-semibold text-xs transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                      >
+                        {duplicateEvaluation.kind === 'CASE_C_DEAD_REQUIRES_ACTIVE_STATUS'
+                          ? 'Revive & Claim Lead'
+                          : duplicateEvaluation.kind === 'CASE_C_FRESH_CLAIMABLE_UNASSIGNED'
+                          ? 'Claim Lead Into My Queue'
+                          : 'Claim Lead & Save Status'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Optional fields grid */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -487,7 +723,7 @@ export function AddLeadModal({
                     setAltPhoneInput(e.target.value);
                     setFirestoreBlurDuplicate(null);
                   }}
-                  onBlur={() => void handleInputBlurDuplicateCheck()}
+                  onBlur={() => void runFirestoreDuplicateCheck()}
                   placeholder="09429360746"
                   className="w-full px-3 py-2 rounded bg-slate-50 dark:bg-[#0B0D12] border border-slate-200 dark:border-white/10 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:border-[#E5B842]"
                 />
@@ -504,8 +740,9 @@ export function AddLeadModal({
                   id="single-initial-status"
                   data-testid="single-initial-status-select"
                   value={initialStatus}
+                  disabled={Boolean(activeDuplicateMatch)}
                   onChange={(e) => setInitialStatus(e.target.value as LeadStatus)}
-                  className="w-full px-2.5 py-2 rounded bg-slate-50 dark:bg-[#0B0D12] border border-slate-200 dark:border-white/10 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:border-[#E5B842]"
+                  className="w-full px-2.5 py-2 rounded bg-slate-50 dark:bg-[#0B0D12] border border-slate-200 dark:border-white/10 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:border-[#E5B842] disabled:opacity-50"
                 >
                   {INITIAL_STATUS_OPTIONS.map((opt) => (
                     <option key={opt.value} value={opt.value}>
@@ -591,179 +828,6 @@ export function AddLeadModal({
               </div>
             </div>
 
-            {/* 2. Three-Tier Existing Lead Collision Card */}
-            {activeDuplicateMatch && existingCollisionLead && (
-              <div
-                role="alert"
-                data-testid="existing-lead-collision-card"
-                className="p-3.5 rounded-xl bg-amber-500/[0.08] border border-amber-500/35 text-xs space-y-3"
-              >
-                {/* Header & Existing Lead Metadata */}
-                <div className="flex items-start justify-between gap-2 border-b border-amber-500/20 pb-2.5">
-                  <div className="flex items-start gap-2 min-w-0">
-                    <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
-                    <div className="min-w-0">
-                      <div className="font-bold text-slate-900 dark:text-white truncate">
-                        Existing Lead Detected: {existingCollisionLead.companyName}
-                      </div>
-                      <p className="text-[11px] text-amber-700 dark:text-amber-300/90 mt-0.5">
-                        {activeDuplicateMatch.reason}
-                      </p>
-                    </div>
-                  </div>
-                  <span
-                    data-testid="collision-lead-status-badge"
-                    className="px-2 py-0.5 rounded border border-amber-500/40 bg-amber-500/15 font-mono text-[10px] font-bold text-amber-800 dark:text-amber-300 shrink-0"
-                  >
-                    {existingCollisionLead.status}
-                  </span>
-                </div>
-
-                {/* Metadata Grid: Assigned Sales Rep & Last Called Date */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] font-mono bg-white/60 dark:bg-[#0B0D12]/80 p-2.5 rounded-lg border border-amber-500/20">
-                  <div className="flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
-                    <UserCheck className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                    <span className="text-slate-500">Assigned Rep:</span>
-                    <span
-                      data-testid="collision-assigned-rep"
-                      className="font-semibold text-slate-900 dark:text-white truncate"
-                    >
-                      {assignedRepLabel}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
-                    <Clock className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                    <span className="text-slate-500">Last Called:</span>
-                    <span
-                      data-testid="collision-last-called-date"
-                      className="font-semibold text-slate-900 dark:text-white"
-                    >
-                      {lastCalledLabel}
-                    </span>
-                  </div>
-                </div>
-
-                {/* SCENARIO A: Unclaimed or Cold (FRESH, DIDNT_RECEIVE, SWITCH_OFF, NOT_INTERESTED, DIDNT_RECEIVE_DEAD, SWITCH_OFF_DEAD) */}
-                {collisionScenario === 'SCENARIO_A_UNCLAIMED_OR_COLD' && (
-                  <div
-                    data-testid="collision-scenario-a"
-                    className="space-y-2 pt-0.5"
-                  >
-                    <p className="text-[11px] text-slate-600 dark:text-slate-300">
-                      This lead is currently unclaimed or cold ({existingCollisionLead.status}). Claim it into your pipeline and update its status without creating a duplicate.
-                    </p>
-                    <div className="flex justify-end">
-                      <button
-                        type="button"
-                        data-testid="claim-and-update-existing-lead-btn"
-                        onClick={handleClaimOrUpdateExisting}
-                        className="w-full sm:w-auto px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold text-xs transition-colors cursor-pointer"
-                      >
-                        Claim &amp; Update Existing Lead
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {/* SCENARIO B: Owned by the SAME Logged-In Sales Rep */}
-                {collisionScenario === 'SCENARIO_B_OWNED_BY_SAME_REP' && (
-                  <div
-                    data-testid="collision-scenario-b"
-                    className="space-y-2 pt-0.5"
-                  >
-                    <p
-                      data-testid="scenario-b-pipeline-msg"
-                      className="text-xs font-medium text-amber-800 dark:text-amber-300"
-                    >
-                      This lead is already in your personal pipeline under{' '}
-                      <span className="font-mono font-bold">
-                        {existingCollisionLead.status}
-                      </span>
-                      .
-                    </p>
-                    <div className="flex justify-end">
-                      <button
-                        type="button"
-                        data-testid="update-my-existing-lead-btn"
-                        onClick={handleClaimOrUpdateExisting}
-                        className="w-full sm:w-auto px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold text-xs transition-colors cursor-pointer"
-                      >
-                        Update My Existing Lead Status &amp; Notes
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {/* SCENARIO C: Owned by ANOTHER Sales Rep in PROPOSAL_SHARED, FUTURE_REQUIREMENT, or INTERESTED */}
-                {collisionScenario === 'SCENARIO_C_OWNED_BY_ANOTHER_REP' && (
-                  <div
-                    data-testid="collision-scenario-c"
-                    className="space-y-3 pt-1"
-                  >
-                    <div
-                      data-testid="scenario-c-warning-banner"
-                      className="p-2.5 rounded-lg bg-red-500/10 border border-red-500/30 text-red-700 dark:text-red-300 text-xs leading-relaxed"
-                    >
-                      This client is currently assigned to{' '}
-                      <strong className="font-bold">{assignedRepLabel}</strong> with
-                      status{' '}
-                      <strong className="font-mono font-bold">
-                        {existingCollisionLead.status}
-                      </strong>
-                      .
-                    </div>
-
-                    {/* Hot Client / Ready to Give Project Now Escalation Workflow */}
-                    <div className="p-3 rounded-lg bg-emerald-500/[0.07] border border-emerald-500/30 space-y-2.5">
-                      <div className="flex items-center gap-1.5 text-emerald-700 dark:text-emerald-300 font-semibold text-xs">
-                        <Flame className="w-4 h-4 text-amber-500 shrink-0" />
-                        <span>
-                          Hot Client / Ready to Give Project Now Escalation
-                        </span>
-                      </div>
-                      <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
-                        Escalate this client directly to the Owner Closing Queue while preserving{' '}
-                        <strong>{assignedRepLabel}</strong> as the Originating Rep and recording your co-escalation.
-                      </p>
-                      <div>
-                        <label
-                          htmlFor="urgent-handover-note"
-                          className="block text-[11px] font-semibold text-slate-700 dark:text-slate-200 mb-1"
-                        >
-                          Urgent Handover Note (What did the client commit to right now?){' '}
-                          <span className="text-red-500">*</span>
-                        </label>
-                        <textarea
-                          id="urgent-handover-note"
-                          data-testid="urgent-handover-note-input"
-                          rows={2}
-                          required
-                          value={urgentHandoverNote}
-                          onChange={(e) => {
-                            setUrgentHandoverNote(e.target.value);
-                            if (formError) setFormError(null);
-                          }}
-                          placeholder="e.g., Client ready to issue PO for 250 kW plant today, needs final Owner closing call now."
-                          className="w-full px-3 py-2 rounded bg-white dark:bg-[#0B0D12] border border-emerald-500/30 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500 resize-none"
-                        />
-                      </div>
-                      <div className="flex justify-end">
-                        <button
-                          type="button"
-                          data-testid="escalate-hot-client-btn"
-                          onClick={handleEscalateHotClient}
-                          className="w-full sm:w-auto px-4 py-2 rounded-lg bg-gradient-to-r from-[#7C6328] to-emerald-600 hover:from-[#8F722E] hover:to-emerald-500 text-white font-semibold text-xs transition-all flex items-center justify-center gap-1.5 shadow-sm cursor-pointer"
-                        >
-                          <Flame className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-                          <span>Escalate to Owner Queue (Client Ready Now)</span>
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-
             {formError && (
               <div
                 role="alert"
@@ -775,7 +839,7 @@ export function AddLeadModal({
             )}
           </div>
 
-          {/* Sticky Footer Buttons: Standard [+ Save Lead] is strictly DISABLED and HIDDEN when activeDuplicateMatch exists */}
+          {/* Sticky Footer Buttons: Submit/Claim strictly disabled when hard-blocked or duplicate exists */}
           <div className="sticky bottom-0 bg-white dark:bg-[#12151C] flex items-center justify-end gap-2 pt-3 pb-1 border-t border-slate-200 dark:border-white/10 shrink-0">
             <button
               type="button"
@@ -784,19 +848,19 @@ export function AddLeadModal({
             >
               Cancel
             </button>
-            {!activeDuplicateMatch && (
+            {(!activeDuplicateMatch || isHardBlocked) && (
               <button
                 type="submit"
-                disabled={Boolean(activeDuplicateMatch)}
+                disabled={Boolean(activeDuplicateMatch) || isCheckingDuplicate}
                 data-testid="save-single-lead-btn"
-                className="px-4 py-2 sm:py-1.5 rounded-lg bg-[#7C6328] hover:bg-[#8F722E] text-white text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                className="px-4 py-2 sm:py-1.5 rounded-lg bg-[#7C6328] hover:bg-[#8F722E] text-white text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
               >
-                {sanitizedPrimary.isValid ? (
+                {sanitizedPrimary.isValid && !activeDuplicateMatch ? (
                   <CheckCircle2 className="w-3.5 h-3.5 text-[#E5B842]" />
                 ) : (
                   <Plus className="w-3.5 h-3.5" />
                 )}
-                <span>Save Lead</span>
+                <span>{isHardBlocked ? 'Claim Blocked' : 'Save Lead'}</span>
               </button>
             )}
           </div>
@@ -805,4 +869,3 @@ export function AddLeadModal({
     </div>
   );
 }
-

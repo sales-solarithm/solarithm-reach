@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import {
   DuplicateResolutionMode,
+  ImportBatchRegistryRecord,
   LeadRecord,
   RawSheetRow,
   SanitizedRowItem,
@@ -27,6 +28,11 @@ import {
   runPreFlightIngestionCheck,
 } from '@/lib/leadStore';
 import { sanitizeFirestorePayload } from '@/lib/firestoreSanitizer';
+import {
+  buildImportBatchRegistryRecordPure,
+  generateDeterministicImportBatchIdPure,
+  saveImportBatchRegistryToFirestore,
+} from '@/lib/importBatchService';
 import {
   EXCEL_STREAM_CHUNK_SIZE,
   ExcelWorkerProgressEvent,
@@ -50,6 +56,8 @@ export { EXCEL_TEMPLATE_HEADERS };
 export interface ExcelCommitMetadata {
   importBatchId: string;
   fileName: string;
+  importedAt: string;
+  registryRecord: ImportBatchRegistryRecord;
   preOverwriteSnapshots: LeadRecord[];
   commitResult: PartialFailureCommitReport;
 }
@@ -300,11 +308,14 @@ export function ExcelUploadModal({
     item: SanitizedRowItem,
     indexOffset: number,
     importBatchId: string,
+    importFileName: string,
     nowIso: string
   ): LeadRecord => {
     const built = buildLeadRecordFromSanitizedRowPure(item, {
       id: `ingested-${Date.now()}-${indexOffset}`,
       importBatchId,
+      importFileName,
+      importedAt: nowIso,
       nowIso,
       employees: employeePool,
       uploaderUser: currentUser,
@@ -318,16 +329,18 @@ export function ExcelUploadModal({
 
     let shouldCloseModal = false;
     try {
-      const nowIso = new Date().toISOString();
-      const datePart = nowIso.slice(0, 10).replace(/-/g, '_');
-      const importBatchId = `IMP_${datePart}_${String(Date.now()).slice(-5)}`;
+      const nowDate = new Date();
+      const nowIso = nowDate.toISOString();
+      const effectiveFileName = fileName || 'Sheet_Upload.xlsx';
+      const importBatchId = generateDeterministicImportBatchIdPure(nowDate);
 
       const newLeads: LeadRecord[] = auditResult.validFreshLeads.map((item, idx) =>
-        buildIngestedLeadRecord(item, idx, importBatchId, nowIso)
+        buildIngestedLeadRecord(item, idx, importBatchId, effectiveFileName, nowIso)
       );
 
       const updatedLeads: LeadRecord[] = [];
       const preOverwriteSnapshots: LeadRecord[] = [];
+      let duplicatesSkippedCount = 0;
 
       for (const conflict of auditResult.duplicatesDetected) {
         const shouldOverwrite =
@@ -337,11 +350,15 @@ export function ExcelUploadModal({
         if (shouldOverwrite) {
           const existing = conflict.existingLead;
           preOverwriteSnapshots.push({ ...existing });
+          // Preserve existing lead's original importBatchId and importFileName when merging metadata
           const merged = mergeDuplicateLeadRecord(existing, conflict.incoming, nowIso, {
             employees: employeePool,
             uploaderUser: currentUser,
           });
           updatedLeads.push(sanitizeFirestorePayload(merged));
+        } else {
+          // Skipped duplicates retain their original importBatchId and are never overwritten
+          duplicatesSkippedCount += 1;
         }
       }
 
@@ -355,10 +372,30 @@ export function ExcelUploadModal({
         return;
       }
 
+      const totalRowsParsed =
+        auditResult.validFreshLeads.length +
+        auditResult.duplicatesDetected.length +
+        auditResult.malformedRows.length;
+
+      const registryRecord = buildImportBatchRegistryRecordPure({
+        importBatchId,
+        fileName: effectiveFileName,
+        importedAt: nowIso,
+        importedBy: currentUser?.email || 'owner@solarithmdesign.com',
+        importedByName: currentUser?.name || null,
+        totalRowsParsed,
+        newLeadsCommitted: newLeads.length,
+        duplicatesSkipped: duplicatesSkippedCount,
+      });
+
+      await saveImportBatchRegistryToFirestore(registryRecord);
+
       shouldCloseModal = true;
       onCommitIngestion(newLeads, updatedLeads, {
         importBatchId,
-        fileName: fileName || 'Sheet_Upload.xlsx',
+        fileName: effectiveFileName,
+        importedAt: nowIso,
+        registryRecord,
         preOverwriteSnapshots,
         commitResult,
       });

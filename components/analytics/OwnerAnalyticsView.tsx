@@ -4,6 +4,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AreaChart,
   Area,
+  ComposedChart,
+  Bar,
   Line,
   XAxis,
   YAxis,
@@ -1061,55 +1063,55 @@ export function OwnerAnalyticsView({
           </div>
         </div>
 
-        {/* Chart 03: Full Pipeline Conversion Velocity (Smooth Monotone AreaChart with Gold-to-Emerald Gradient) */}
+        {/* Chart 03: Rep Outreach Effort vs. Positive Yield (Calls Dialed vs. Proposals + Interested & Unreachable Rate % by Rep) */}
         <div
-          data-testid="chart-pipeline-conversion-funnel"
+          data-testid="chart-rep-effort-vs-yield"
           className="p-4 rounded-xl bg-white dark:bg-[#11141B] border border-neutral-200 dark:border-neutral-800 flex flex-col justify-between"
         >
           <div className="flex items-start justify-between gap-2 mb-3">
             <div>
               <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-800 dark:text-slate-200">
-                03. Full Pipeline Conversion Velocity
+                03. Rep Outreach Effort vs. Positive Yield
               </h3>
               <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                Total Dialed &rarr; Proposals Shared &rarr; Interested (Owner Queue) &rarr; Closed Won
+                Calls Dialed vs. Positive Outcomes (Proposals + Interested) &amp; Unreachable Rate % by Rep
               </p>
             </div>
+            <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
+              {focusedView.focusedRepEffortVsYield.length} Reps
+            </span>
           </div>
 
-          <div className="h-44 w-full">
+          <div className="h-52 w-full">
             <ResponsiveContainer width="100%" height="100%">
-              <AreaChart
-                data={focusedView.focusedPipelineFunnel}
-                margin={{ top: 10, right: 18, left: -16, bottom: 0 }}
+              <ComposedChart
+                data={focusedView.focusedRepEffortVsYield}
+                margin={{ top: 10, right: 6, left: -16, bottom: 0 }}
               >
-                <defs>
-                  <linearGradient
-                    id="gradPipelineGoldEmerald"
-                    x1="0"
-                    y1="0"
-                    x2="0"
-                    y2="1"
-                  >
-                    <stop offset="5%" stopColor="#D4AF37" stopOpacity={0.22} />
-                    <stop offset="60%" stopColor="#10B981" stopOpacity={0.12} />
-                    <stop offset="95%" stopColor="#10B981" stopOpacity={0.0} />
-                  </linearGradient>
-                </defs>
                 <CartesianGrid
                   strokeDasharray="3 3"
                   vertical={false}
                   stroke="rgba(148, 163, 184, 0.15)"
                 />
                 <XAxis
-                  dataKey="shortStage"
+                  dataKey="shortName"
                   tick={{ fontSize: 10, fill: '#94A3B8' }}
                   axisLine={{ stroke: 'rgba(148, 163, 184, 0.2)' }}
                   tickLine={false}
                 />
                 <YAxis
+                  yAxisId="left"
                   allowDecimals={false}
                   tick={{ fontSize: 10, fill: '#94A3B8' }}
+                  axisLine={false}
+                  tickLine={false}
+                />
+                <YAxis
+                  yAxisId="right"
+                  orientation="right"
+                  domain={[0, 100]}
+                  unit="%"
+                  tick={{ fontSize: 10, fill: '#F59E0B' }}
                   axisLine={false}
                   tickLine={false}
                 />
@@ -1122,47 +1124,86 @@ export function OwnerAnalyticsView({
                     color: '#F8FAFC',
                   }}
                 />
-                <Area
+                <Legend
+                  wrapperStyle={{ fontSize: '11px', paddingTop: '6px' }}
+                />
+                <Bar
+                  yAxisId="left"
+                  dataKey="batchCallsDialed"
+                  name="Batch Calls Dialed"
+                  fill="#64748B"
+                  radius={[4, 4, 0, 0]}
+                  maxBarSize={24}
+                />
+                <Bar
+                  yAxisId="left"
+                  dataKey="positiveOutcomes"
+                  name="Positive Outcomes (Prop + Int)"
+                  fill="#10B981"
+                  radius={[4, 4, 0, 0]}
+                  maxBarSize={24}
+                />
+                <Line
+                  yAxisId="right"
                   type="monotone"
-                  dataKey="count"
-                  name="Pipeline Leads"
-                  stroke="#D4AF37"
-                  strokeWidth={2.5}
-                  fill="url(#gradPipelineGoldEmerald)"
-                  dot={{ r: 3, strokeWidth: 2, fill: '#10B981' }}
+                  dataKey="unreachableRatePct"
+                  name="Unreachable Rate (%)"
+                  stroke="#F59E0B"
+                  strokeWidth={2.2}
+                  dot={{ r: 3, strokeWidth: 2, fill: '#F59E0B' }}
                   activeDot={{ r: 5 }}
                 />
-                {focusedView.effectiveMode === 'ISOLATED_REP' && (
-                  <Line
-                    type="monotone"
-                    dataKey="teamAverageCount"
-                    name="Per-Rep Team Avg"
-                    stroke="#94A3B8"
-                    strokeWidth={2}
-                    strokeDasharray="4 4"
-                    dot={false}
-                  />
-                )}
-              </AreaChart>
+              </ComposedChart>
             </ResponsiveContainer>
           </div>
 
-          {/* 4 Clean Percentage Summary Callouts Along the Bottom Footer */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-3 border-t border-neutral-200 dark:border-neutral-800">
-            {focusedView.focusedPipelineFunnel.map((stage) => (
-              <div key={stage.stage} className="text-xs">
-                <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
-                  {stage.shortStage}
+          {/* 4-Stat Effort vs. Yield Summary Footer */}
+          {(() => {
+            const rows = focusedView.focusedRepEffortVsYield;
+            const totalDialed = rows.reduce((s, r) => s + r.batchCallsDialed, 0);
+            const totalPositive = rows.reduce((s, r) => s + r.positiveOutcomes, 0);
+            const totalUnreachable = rows.reduce((s, r) => s + r.unreachableCount, 0);
+            const positiveYieldPct =
+              totalDialed > 0 ? (totalPositive / totalDialed) * 100 : 0;
+            const avgUnreachablePct =
+              totalDialed > 0 ? (totalUnreachable / totalDialed) * 100 : 0;
+            return (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-3 border-t border-neutral-200 dark:border-neutral-800">
+                <div className="text-xs">
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                    Batch Calls Dialed
+                  </div>
+                  <div className="font-mono font-bold text-slate-900 dark:text-white tabular-nums mt-0.5">
+                    {totalDialed.toLocaleString()}
+                  </div>
                 </div>
-                <div className="font-mono font-bold text-slate-900 dark:text-white tabular-nums mt-0.5">
-                  {stage.count.toLocaleString()}{' '}
-                  <span className="text-[10px] font-normal text-slate-500">
-                    ({stage.conversionFromPrevPct.toFixed(1)}%)
-                  </span>
+                <div className="text-xs">
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                    Positive Outcomes
+                  </div>
+                  <div className="font-mono font-bold text-emerald-600 dark:text-emerald-400 tabular-nums mt-0.5">
+                    {totalPositive.toLocaleString()}
+                  </div>
+                </div>
+                <div className="text-xs">
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                    Positive Yield %
+                  </div>
+                  <div className="font-mono font-bold text-[#B88917] dark:text-[#D4AF37] tabular-nums mt-0.5">
+                    {positiveYieldPct.toFixed(1)}%
+                  </div>
+                </div>
+                <div className="text-xs">
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                    Unreachable Rate %
+                  </div>
+                  <div className="font-mono font-bold text-amber-600 dark:text-amber-400 tabular-nums mt-0.5">
+                    {avgUnreachablePct.toFixed(1)}%
+                  </div>
                 </div>
               </div>
-            ))}
-          </div>
+            );
+          })()}
         </div>
 
         {/* Chart 04: Call Disposition Breakdown (Minimal Donut + Distribution Bar) */}

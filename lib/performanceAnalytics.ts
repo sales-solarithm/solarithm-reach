@@ -1,6 +1,6 @@
 import { CANONICAL_NEXUS_EMPLOYEES } from './authService';
 import { ActiveReachSalesRep } from './employeeQueries';
-import { computeCooldownUntil } from './batchGenerator';
+import { computeCooldownUntil, computeRecycleEligibleAt } from './batchGenerator';
 import { computeOperationalDatesForStatus } from './leadStore';
 import { sanitizeFirestorePayload } from './firestoreSanitizer';
 import { CallLogEntry, LeadRecord, LeadStatus, OwnerSubStatus } from './types';
@@ -47,9 +47,22 @@ export interface RepScorecardRow {
   proposalsShared: number;
   interestedGenerated: number;
   convertedToClientsWon: number;
+  unreachableCount: number;
   interestedConversionRate: number; // Interested / Calls Dialed %
   wonConversionRate: number; // Won / Interested %
   sparkline7d: SparklinePoint[]; // 7-Day Mini Smooth Sparkline trajectory
+}
+
+export interface RepEffortYieldPoint {
+  repEmail: string;
+  repName: string;
+  shortName: string;
+  batchCallsDialed: number;
+  positiveOutcomes: number; // Proposals Shared + Interested
+  proposalsShared: number;
+  interestedGenerated: number;
+  unreachableCount: number; // Didn't Receive + Switch Off
+  unreachableRatePct: number; // Unreachable / Batch Calls Dialed %
 }
 
 export interface DailyRepCallPoint {
@@ -125,6 +138,7 @@ export interface OwnerAnalyticsReport {
   dailyCallingVolumeByRep: DailyRepCallPoint[];
   dailyOutcomeSplineSeries: DailyOutcomeSplinePoint[];
   interestedVsNewLeadsByRep: RepComparisonPoint[];
+  repEffortVsYieldByRep: RepEffortYieldPoint[];
   pipelineConversionFunnel: FunnelStagePoint[];
   callDispositionBreakdown: DispositionSlicePoint[];
 }
@@ -440,18 +454,35 @@ export function applyCallDispositionUpdatePure(
   }
 
   const isExistingInterestedLead = lead.status === 'INTERESTED';
+  const isExistingProposalLead = lead.status === 'PROPOSAL_SHARED';
+  const isExistingFutureLead = lead.status === 'FUTURE_REQUIREMENT';
+  const isExistingWarmFollowUpLead = isExistingProposalLead || isExistingFutureLead;
+
+  const callMsRaw = new Date(callDateIso).getTime();
+  const callMs = Number.isNaN(callMsRaw) ? Date.now() : callMsRaw;
+  const addDaysIso = (days: number) =>
+    new Date(callMs + days * 24 * 60 * 60 * 1000).toISOString();
+
   let finalStatus: LeadStatus = params.newStatus;
   let nextDidntReceive = lead.didntReceiveCount || 0;
   let nextSwitchOff = lead.switchOffCount || 0;
   let nextCooldown: string | null = lead.cooldownUntil || null;
   let nextFollowUp: string | null = lead.nextFollowUpDate || null;
+  let nextProposalFollowUpCount: number = lead.proposalFollowUpCount || 0;
+  let nextFutureFollowUpCount: number = lead.futureFollowUpCount || 0;
+  let nextRecycleEligibleAt: string | null = lead.recycleEligibleAt ?? null;
+  let nextLastWarmSubStatus: 'DIDNT_RECEIVE' | 'SWITCH_OFF' | null =
+    lead.lastWarmSubStatus ?? null;
   let nextOwnerSubStatus: OwnerSubStatus | null | undefined =
     lead.ownerSubStatus ?? null;
   let nextOwnerCallAttempts: number = lead.ownerCallAttempts || 0;
   let nextLastOwnerCalledDate: string | null = lead.lastOwnerCalledDate || null;
+  let warmSubAttemptLabel: string | null = null;
 
-  // Rule: Once a lead reaches `INTERESTED` (Owner Closing Queue), it must NEVER return to `FRESH`, `REVIVED_FRESH`, `DIDNT_RECEIVE`, or `SWITCH_OFF`.
+  // Rule 1: Once a lead reaches `INTERESTED` (Owner Closing Queue), it must NEVER return to `FRESH`, `REVIVED_FRESH`, `DIDNT_RECEIVE`, or `SWITCH_OFF`.
   if (isExistingInterestedLead || params.ownerSubStatus !== undefined) {
+    nextRecycleEligibleAt = null;
+    nextLastWarmSubStatus = null;
     if (params.newStatus === 'CLOSED_WON') {
       finalStatus = 'CLOSED_WON';
       nextOwnerSubStatus = 'WON';
@@ -494,8 +525,29 @@ export function applyCallDispositionUpdatePure(
         nextFollowUp = lead.nextFollowUpDate || null;
       }
     }
+  } else if (
+    isExistingWarmFollowUpLead &&
+    (params.newStatus === 'DIDNT_RECEIVE' || params.newStatus === 'SWITCH_OFF')
+  ) {
+    // Rule 2: Never return warm leads (PROPOSAL_SHARED / FUTURE_REQUIREMENT) to FRESH or cold pool!
+    // Keep their primary category intact, record the sub-attempt, and reschedule next follow-up (+1 day)
+    // so if dialed from ⚠️ Missed to Call it leaves ⚠️ Missed to Call cleanly.
+    finalStatus = lead.status;
+    if (params.newStatus === 'DIDNT_RECEIVE') {
+      nextDidntReceive += 1;
+      nextLastWarmSubStatus = 'DIDNT_RECEIVE';
+      warmSubAttemptLabel = `${lead.status} (Sub-attempt: Didn't Receive)`;
+    } else {
+      nextSwitchOff += 1;
+      nextLastWarmSubStatus = 'SWITCH_OFF';
+      warmSubAttemptLabel = `${lead.status} (Sub-attempt: Switch Off)`;
+    }
+    nextCooldown = null;
+    nextRecycleEligibleAt = null;
+    nextFollowUp = addDaysIso(1);
   } else {
-    // Standard Sales Rep cold-calling / follow-up state machine
+    // Standard Sales Rep cold-calling & warm follow-up escalation state machine
+    nextLastWarmSubStatus = null;
     if (params.newStatus === 'DIDNT_RECEIVE') {
       nextDidntReceive += 1;
       if (nextDidntReceive >= 10) {
@@ -505,6 +557,7 @@ export function applyCallDispositionUpdatePure(
         nextCooldown = computeCooldownUntil(callDateIso);
       }
       nextFollowUp = null;
+      nextRecycleEligibleAt = null;
     } else if (params.newStatus === 'SWITCH_OFF') {
       nextSwitchOff += 1;
       if (nextSwitchOff >= 3) {
@@ -514,32 +567,84 @@ export function applyCallDispositionUpdatePure(
         nextCooldown = computeCooldownUntil(callDateIso);
       }
       nextFollowUp = null;
+      nextRecycleEligibleAt = null;
+    } else if (params.newStatus === 'PROPOSAL_SHARED') {
+      // Automated PROPOSAL_SHARED Escalation Cadence: 2d -> 3d -> 4d -> FUTURE_REQUIREMENT
+      nextCooldown = null;
+      nextRecycleEligibleAt = null;
+      if (!isExistingProposalLead) {
+        // Initial PROPOSAL_SHARED: +2 days
+        finalStatus = 'PROPOSAL_SHARED';
+        nextProposalFollowUpCount = 0;
+        nextFollowUp = addDaysIso(2);
+      } else {
+        const currentProposalFollowUps = lead.proposalFollowUpCount || 0;
+        if (currentProposalFollowUps === 0) {
+          // Follow-Up #1: +3 days
+          finalStatus = 'PROPOSAL_SHARED';
+          nextProposalFollowUpCount = 1;
+          nextFollowUp = addDaysIso(3);
+        } else if (currentProposalFollowUps === 1) {
+          // Follow-Up #2: +4 days
+          finalStatus = 'PROPOSAL_SHARED';
+          nextProposalFollowUpCount = 2;
+          nextFollowUp = addDaysIso(4);
+        } else {
+          // Follow-Up #3: Auto-transition from PROPOSAL_SHARED -> FUTURE_REQUIREMENT (+30 days)
+          finalStatus = 'FUTURE_REQUIREMENT';
+          nextProposalFollowUpCount = currentProposalFollowUps + 1;
+          nextFutureFollowUpCount = 0;
+          nextFollowUp = addDaysIso(30);
+        }
+      }
+    } else if (params.newStatus === 'FUTURE_REQUIREMENT') {
+      // Automated FUTURE_REQUIREMENT 3-Strike Rule: 3rd follow-up remaining FUTURE_REQUIREMENT -> DEAD_LEAD
+      nextCooldown = null;
+      nextRecycleEligibleAt = null;
+      if (!isExistingFutureLead) {
+        finalStatus = 'FUTURE_REQUIREMENT';
+        nextFutureFollowUpCount = 0;
+        nextFollowUp = addDaysIso(30);
+      } else {
+        const incrementedStrikes = (lead.futureFollowUpCount || 0) + 1;
+        nextFutureFollowUpCount = incrementedStrikes;
+        if (incrementedStrikes >= 3) {
+          finalStatus = 'DEAD_LEAD';
+          nextFollowUp = null;
+        } else {
+          finalStatus = 'FUTURE_REQUIREMENT';
+          nextFollowUp = addDaysIso(30);
+        }
+      }
     } else if (
-      params.newStatus === 'PROPOSAL_SHARED' ||
-      params.newStatus === 'FUTURE_REQUIREMENT'
+      params.newStatus === 'NOT_INTERESTED' ||
+      params.newStatus === 'NOT_A_SOLAR_COMPANY'
     ) {
-      const opDates = computeOperationalDatesForStatus(
-        params.newStatus,
-        callDateIso
-      );
-      nextCooldown = opDates.cooldownUntil;
-      nextFollowUp = opDates.nextFollowUpDate;
+      // 6-Month Recycling Pool (180 days from call timestamp)
+      finalStatus = params.newStatus;
+      nextCooldown = null;
+      nextFollowUp = null;
+      nextRecycleEligibleAt = computeRecycleEligibleAt(callDateIso);
     } else if (params.newStatus === 'INTERESTED') {
       nextOwnerSubStatus = lead.ownerSubStatus || 'PENDING_FIRST_CALL';
       nextOwnerCallAttempts = lead.ownerCallAttempts || 0;
       nextCooldown = null;
       nextFollowUp = null;
+      nextRecycleEligibleAt = null;
     } else if (params.newStatus === 'CLOSED_WON') {
       nextOwnerSubStatus = 'WON';
       nextCooldown = null;
       nextFollowUp = null;
+      nextRecycleEligibleAt = null;
     } else if (params.newStatus === 'LEAD_LOST') {
       nextOwnerSubStatus = 'LOST';
       nextCooldown = null;
       nextFollowUp = null;
+      nextRecycleEligibleAt = null;
     } else {
       nextCooldown = null;
       nextFollowUp = null;
+      nextRecycleEligibleAt = null;
     }
   }
 
@@ -566,9 +671,10 @@ export function applyCallDispositionUpdatePure(
     : actorName;
 
   const statusNoteSummary =
-    finalStatus === 'INTERESTED' && nextOwnerSubStatus
+    warmSubAttemptLabel ||
+    (finalStatus === 'INTERESTED' && nextOwnerSubStatus
       ? `INTERESTED (${nextOwnerSubStatus})`
-      : finalStatus;
+      : finalStatus);
 
   const newLogEntry: CallLogEntry = {
     id: `call-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -634,6 +740,10 @@ export function applyCallDispositionUpdatePure(
       : Math.max(1, lead.callCount ?? lead.callAttempts ?? 1),
     didntReceiveCount: nextDidntReceive,
     switchOffCount: nextSwitchOff,
+    proposalFollowUpCount: nextProposalFollowUpCount,
+    futureFollowUpCount: nextFutureFollowUpCount,
+    recycleEligibleAt: nextRecycleEligibleAt,
+    lastWarmSubStatus: nextLastWarmSubStatus,
     lastCalled: isOwnerPipelineUpdate
       ? lead.lastCalled || lead.lastCalledDate || callDateIso
       : wasFreshBeforeUpdate
@@ -765,7 +875,9 @@ function getRepCallDatesOnLead(
  */
 export function isManualLeadAdditionPure(lead: LeadRecord): boolean {
   if (lead.source === 'manual') return true;
+  if (lead.source === 'excel') return false;
   if (lead.importBatchId) return false;
+  if (lead.assignedBatchId) return false;
   return Boolean(lead.createdByEmail && lead.createdByEmail.trim());
 }
 
@@ -987,6 +1099,7 @@ export function computeOwnerAnalyticsPure(
     let proposalsShared = 0;
     let interestedGenerated = 0;
     let convertedToClientsWon = 0;
+    let unreachableCount = 0;
 
     const sparkMap = new Map<string, number>();
     for (const ymd of sparklineBounds.dayBuckets) {
@@ -998,6 +1111,19 @@ export function computeOwnerAnalyticsPure(
       const callDatesInPeriod = getRepCallDatesOnLead(lead, rep.repEmail, bounds);
       if (callDatesInPeriod.length > 0) {
         callsDialed += 1;
+
+        const isUnreachableOutcome =
+          lead.status === 'DIDNT_RECEIVE' ||
+          lead.status === 'DIDNT_RECEIVE_DEAD' ||
+          lead.status === 'SWITCH_OFF' ||
+          lead.status === 'SWITCH_OFF_DEAD' ||
+          lead.lastWarmSubStatus === 'DIDNT_RECEIVE' ||
+          lead.lastWarmSubStatus === 'SWITCH_OFF' ||
+          (lead.status === 'FRESH' &&
+            ((lead.didntReceiveCount || 0) > 0 || (lead.switchOffCount || 0) > 0));
+        if (isUnreachableOutcome) {
+          unreachableCount += 1;
+        }
       }
 
       // Populate daily chart buckets for this rep
@@ -1018,7 +1144,7 @@ export function computeOwnerAnalyticsPure(
         }
       }
 
-      // 2. Requirement 4: `New Leads Added` strictly counts leads created manually via `+ Add Lead` modal
+      // 2. Strictly count leads created manually via `+ Add Lead` modal (`source === 'manual'`)
       const manualCreatedInPeriod = getRepManualLeadCreatedDates(
         lead,
         rep.repEmail,
@@ -1124,7 +1250,10 @@ export function computeOwnerAnalyticsPure(
       }
 
       callsDialed = Math.max(callsDialed, statsCallsInPeriod);
-      newLeadsAdded = Math.max(newLeadsAdded, statsNewLeadsInPeriod);
+      // Only fall back to daily_stats.newLeadsAdded when leads array is empty so legacy batch-dial pollution never leaks into New Leads Added (+ Add Lead)
+      if (leads.length === 0) {
+        newLeadsAdded = Math.max(newLeadsAdded, statsNewLeadsInPeriod);
+      }
       proposalsShared = Math.max(proposalsShared, statsProposalsInPeriod);
       interestedGenerated = Math.max(interestedGenerated, statsInterestedInPeriod);
       convertedToClientsWon = Math.max(convertedToClientsWon, statsWonInPeriod);
@@ -1154,6 +1283,7 @@ export function computeOwnerAnalyticsPure(
       proposalsShared,
       interestedGenerated,
       convertedToClientsWon,
+      unreachableCount,
       interestedConversionRate,
       wonConversionRate,
       sparkline7d,
@@ -1193,7 +1323,9 @@ export function computeOwnerAnalyticsPure(
           outPoint.interestedGenerated,
           stDay.interested
         );
-        outPoint.newLeadsAdded = Math.max(outPoint.newLeadsAdded, stDay.newLeads);
+        if (leads.length === 0) {
+          outPoint.newLeadsAdded = Math.max(outPoint.newLeadsAdded, stDay.newLeads);
+        }
         outPoint.convertedToClientsWon = Math.max(
           outPoint.convertedToClientsWon,
           stDay.won
@@ -1351,6 +1483,25 @@ export function computeOwnerAnalyticsPure(
     convertedToClientsWon: r.convertedToClientsWon,
   }));
 
+  const repEffortVsYieldByRep: RepEffortYieldPoint[] = scorecardRows.map((r) => {
+    const positiveOutcomes = r.proposalsShared + r.interestedGenerated;
+    const unreachableRatePct =
+      r.callsDialed > 0
+        ? Number(((r.unreachableCount / r.callsDialed) * 100).toFixed(1))
+        : 0;
+    return {
+      repEmail: r.repEmail,
+      repName: r.repName,
+      shortName: r.shortName,
+      batchCallsDialed: r.callsDialed,
+      positiveOutcomes,
+      proposalsShared: r.proposalsShared,
+      interestedGenerated: r.interestedGenerated,
+      unreachableCount: r.unreachableCount,
+      unreachableRatePct,
+    };
+  });
+
   const pipelineConversionFunnel: FunnelStagePoint[] = [
     {
       stage: 'Total Dialed',
@@ -1474,6 +1625,7 @@ export function computeOwnerAnalyticsPure(
     dailyCallingVolumeByRep: Array.from(dailyBucketMap.values()),
     dailyOutcomeSplineSeries: Array.from(dailyOutcomeMap.values()),
     interestedVsNewLeadsByRep,
+    repEffortVsYieldByRep,
     pipelineConversionFunnel,
     callDispositionBreakdown,
   };
@@ -1591,6 +1743,7 @@ export function resolveFocusedOwnerChartViewPure(
   effectiveMode: 'ALL_TEAM' | 'TOP_5' | 'CUSTOM' | 'ISOLATED_REP';
   visibleRepSeries: { repEmail: string; repName: string; shortName: string; color: string }[];
   focusedComparisonPoints: RepComparisonPoint[];
+  focusedRepEffortVsYield: RepEffortYieldPoint[];
   focusedDailyOutcomeSplineSeries: DailyOutcomeSplinePoint[];
   focusedPipelineFunnel: FunnelStagePoint[];
   focusedTotals: {
@@ -1685,6 +1838,9 @@ export function resolveFocusedOwnerChartViewPure(
       effectiveMode: 'ISOLATED_REP',
       visibleRepSeries,
       focusedComparisonPoints,
+      focusedRepEffortVsYield: report.repEffortVsYieldByRep.filter(
+        (r) => r.repEmail === cleanIso
+      ),
       focusedDailyOutcomeSplineSeries,
       focusedPipelineFunnel,
       focusedTotals: {
@@ -1700,6 +1856,7 @@ export function resolveFocusedOwnerChartViewPure(
       effectiveMode: 'ALL_TEAM',
       visibleRepSeries: report.repSeriesMeta.slice(0, 5),
       focusedComparisonPoints: report.interestedVsNewLeadsByRep.slice(0, 10),
+      focusedRepEffortVsYield: report.repEffortVsYieldByRep.slice(0, 10),
       focusedDailyOutcomeSplineSeries: report.dailyOutcomeSplineSeries,
       focusedPipelineFunnel: report.pipelineConversionFunnel,
       focusedTotals: {
@@ -1800,6 +1957,9 @@ export function resolveFocusedOwnerChartViewPure(
       effectiveMode: 'CUSTOM',
       visibleRepSeries,
       focusedComparisonPoints,
+      focusedRepEffortVsYield: report.repEffortVsYieldByRep.filter((r) =>
+        selectedSet.has(r.repEmail)
+      ),
       focusedDailyOutcomeSplineSeries,
       focusedPipelineFunnel,
       focusedTotals: {
@@ -1813,6 +1973,7 @@ export function resolveFocusedOwnerChartViewPure(
   // Default: TOP_5 Performers (automatically caps at 5 lines max)
   const top5Series = report.repSeriesMeta.slice(0, 5);
   const top5Comparison = report.interestedVsNewLeadsByRep.slice(0, 5);
+  const top5EffortYield = report.repEffortVsYieldByRep.slice(0, 5);
   const top5Emails = new Set(top5Series.map((r) => r.repEmail));
   const focusedDailyOutcomeSplineSeries =
     leads && report.repSeriesMeta.length > 5
@@ -1828,6 +1989,7 @@ export function resolveFocusedOwnerChartViewPure(
     effectiveMode: 'TOP_5',
     visibleRepSeries: top5Series,
     focusedComparisonPoints: top5Comparison,
+    focusedRepEffortVsYield: top5EffortYield,
     focusedDailyOutcomeSplineSeries,
     focusedPipelineFunnel: report.pipelineConversionFunnel,
     focusedTotals: {
@@ -1991,7 +2153,9 @@ export function computeSalesRepAnalyticsPure(
       const bucket = dailyMap.get(st.date);
       if (bucket) {
         bucket.callsDialed = Math.max(bucket.callsDialed, st.callsCount || 0);
-        bucket.newLeadsAdded = Math.max(bucket.newLeadsAdded, st.newLeadsAdded || 0);
+        if (leads.length === 0) {
+          bucket.newLeadsAdded = Math.max(bucket.newLeadsAdded, st.newLeadsAdded || 0);
+        }
         bucket.interestedGenerated = Math.max(
           bucket.interestedGenerated,
           st.interestedCount || 0
@@ -2001,7 +2165,9 @@ export function computeSalesRepAnalyticsPure(
 
     myCallsSelectedPeriod = Math.max(myCallsSelectedPeriod, statsCallsPeriod);
     myCallsToday = Math.max(myCallsToday, statsCallsToday);
-    newLeadsAddedByMe = Math.max(newLeadsAddedByMe, statsNewLeads);
+    if (leads.length === 0) {
+      newLeadsAddedByMe = Math.max(newLeadsAddedByMe, statsNewLeads);
+    }
     proposalsShared = Math.max(proposalsShared, statsProposals);
     convertedToInterested = Math.max(convertedToInterested, statsInterested);
     interestedConvertedToClients = Math.max(

@@ -31,6 +31,7 @@ export type LeadStatus =
   | 'NOT_A_SOLAR_COMPANY'
   | 'CLOSED_WON'
   | 'LEAD_LOST'
+  | 'DEAD_LEAD'
   | 'SWITCH_OFF_DEAD'
   | 'DIDNT_RECEIVE_DEAD';
 
@@ -69,8 +70,11 @@ export interface LeadRecord {
   updatedAt: string; // ISO timestamp
   notes?: string;
   callHistory?: CallLogEntry[];
-  // Phase 10: High-volume import rollback & real-time soft lock fields
+  // Phase 10 & Granular Import Tracking: import batch metadata & real-time soft lock fields
   importBatchId?: string | null;
+  importFileName?: string | null;
+  importedAt?: string | null;
+  importBatchWiped?: boolean;
   currentCallerEmail?: string | null;
   currentCallerName?: string | null;
   lockedAt?: string | null;
@@ -109,6 +113,26 @@ export interface LeadRecord {
   ownerSubStatus?: OwnerSubStatus | null;
   ownerCallAttempts?: number;
   lastOwnerCalledDate?: string | null;
+  // Warm Follow-Up Escalation Cadence & 6-Month Recycling Pool metadata
+  proposalFollowUpCount?: number;
+  futureFollowUpCount?: number;
+  recycleEligibleAt?: string | null;
+  lastWarmSubStatus?: 'DIDNT_RECEIVE' | 'SWITCH_OFF' | null;
+}
+
+export interface ImportBatchRegistryRecord {
+  importBatchId: string;
+  fileName: string;
+  importedAt: string; // ISO timestamp
+  importedBy: string; // uploader email
+  importedByName?: string | null;
+  totalRowsParsed: number;
+  newLeadsCommitted: number;
+  duplicatesSkipped: number;
+  wipedAt?: string | null;
+  wipedLeadsCount?: number;
+  preservedLeadsCount?: number;
+  isLegacyReconstructed?: boolean;
 }
 
 export type OwnerSubStatus =

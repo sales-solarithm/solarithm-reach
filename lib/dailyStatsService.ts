@@ -217,7 +217,11 @@ export function computeDailyStatsFromLeadsPure(
     }
 
     const isManualCreation =
-      lead.source === 'manual' || (!lead.importBatchId && Boolean(lead.createdByEmail));
+      lead.source === 'manual' ||
+      (!lead.source &&
+        !lead.importBatchId &&
+        !lead.assignedBatchId &&
+        Boolean(lead.createdByEmail && lead.createdByEmail.trim()));
     if (isManualCreation && lead.createdByEmail && lead.createdAt) {
       const creatorIdentity = resolveCanonicalRepIdentity(
         lead.createdByEmail,
@@ -264,8 +268,6 @@ export async function recordFirstFreshTransitionStatsInFirestore(params: {
         repEmail: emailLower,
         repName: cleanName,
         callsCount: increment(1),
-        newLeadsAdded: increment(1),
-        newLeads: increment(1),
         proposalsCount:
           params.newStatus === 'PROPOSAL_SHARED' ? increment(1) : increment(0),
         interestedCount:
@@ -417,6 +419,7 @@ export async function fetchOwnerMetricCountsFromServer(
       interestedSnap,
       futureSnap,
       leadLostSnap,
+      deadLeadSnap,
       notInterestedSnap,
       notSolarSnap,
       switchOffDeadSnap,
@@ -429,6 +432,7 @@ export async function fetchOwnerMetricCountsFromServer(
       getCountFromServer(query(leadsRef, where('status', '==', 'INTERESTED'))),
       getCountFromServer(query(leadsRef, where('status', '==', 'FUTURE_REQUIREMENT'))),
       getCountFromServer(query(leadsRef, where('status', '==', 'LEAD_LOST'))),
+      getCountFromServer(query(leadsRef, where('status', '==', 'DEAD_LEAD'))),
       getCountFromServer(query(leadsRef, where('status', '==', 'NOT_INTERESTED'))),
       getCountFromServer(query(leadsRef, where('status', '==', 'NOT_A_SOLAR_COMPANY'))),
       getCountFromServer(query(leadsRef, where('status', '==', 'SWITCH_OFF_DEAD'))),
@@ -436,13 +440,17 @@ export async function fetchOwnerMetricCountsFromServer(
       getCountFromServer(query(leadsRef, where('status', '==', 'CLOSED_WON'))),
     ]);
 
+    const closedWonClients = closedWonSnap.data().count;
+    const deadLeads =
+      deadLeadSnap.data().count +
+      notInterestedSnap.data().count +
+      notSolarSnap.data().count;
     const deadCount =
       leadLostSnap.data().count +
-      notInterestedSnap.data().count +
-      notSolarSnap.data().count +
+      deadLeads +
       switchOffDeadSnap.data().count +
       didntReceiveDeadSnap.data().count +
-      closedWonSnap.data().count;
+      closedWonClients;
 
     const todayStatsSnap = await getDocs(
       query(collection(reachDb, 'daily_stats'), where('date', '==', todayYmd))
@@ -462,6 +470,8 @@ export async function fetchOwnerMetricCountsFromServer(
       interestedOwnerQueue: interestedSnap.data().count,
       futureRequirement: futureSnap.data().count,
       callsDialedToday,
+      closedWonClients,
+      deadLeads,
       deadClosedOut: deadCount,
       totalAllLeads: allLeadsSnap.data().count,
     };

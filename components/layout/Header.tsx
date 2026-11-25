@@ -13,8 +13,9 @@ import {
   ChevronDown,
 } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
-import { LeadRecord, UserRole } from '@/lib/types';
+import { BatchRecord, LeadRecord, UserRole } from '@/lib/types';
 import { WipeDataButton } from '@/components/admin/WipeDataButton';
+import { SelectiveImportWipeResult } from '@/lib/importBatchService';
 import {
   DEFAULT_TEAM_TARGETS,
   TeamTargetsConfig,
@@ -24,12 +25,14 @@ import { formatRepName } from '@/lib/utils';
 
 export interface HeaderProps {
   leads?: LeadRecord[];
+  batches?: BatchRecord[];
   batchesCount?: number;
   teamTargets?: TeamTargetsConfig;
   dailyCallsCountOverride?: number;
   onOpenExcelModal?: () => void;
   onOpenAddLeadModal?: () => void;
   onWipeAllData?: () => void;
+  onSelectiveImportWipeComplete?: (result: SelectiveImportWipeResult) => void;
 }
 
 export function formatRoleBadgeText(role: UserRole | string, rawName: string): string {
@@ -61,12 +64,14 @@ export function formatSubduedDailyCallsText(calls: number, _target?: number): st
 
 export function Header({
   leads = [],
+  batches = [],
   batchesCount = 0,
   teamTargets: _teamTargets = DEFAULT_TEAM_TARGETS,
   dailyCallsCountOverride,
   onOpenExcelModal,
   onOpenAddLeadModal,
   onWipeAllData,
+  onSelectiveImportWipeComplete,
 }: HeaderProps) {
   const { user, logout } = useAuth();
   const { theme, setTheme } = useTheme();
@@ -178,7 +183,7 @@ export function Header({
             </button>
           )}
 
-          {/* [Import Excel / CSV] and [Wipe All Leads & Batches] strictly inside isOwner block */}
+          {/* [Import Excel / CSV] and [Manage / Wipe Imports] strictly inside isOwner block */}
           {isOwner && (
             <>
               <button
@@ -193,6 +198,9 @@ export function Header({
 
               <WipeDataButton
                 onWipeComplete={onWipeAllData}
+                onSelectiveImportWipeComplete={onSelectiveImportWipeComplete}
+                leads={leads}
+                batches={batches}
                 leadsCount={leads.length}
                 batchesCount={batchesCount}
               />

@@ -110,6 +110,7 @@ export function getStatusPillClasses(status: LeadStatus): string {
     case 'DIDNT_RECEIVE':
     case 'SWITCH_OFF':
       return 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/25';
+    case 'DEAD_LEAD':
     default:
       return 'bg-red-500/10 text-red-700 dark:text-red-300 border-red-500/25';
   }
@@ -287,6 +288,8 @@ export function CallingTable({
   // Hard cap to 50 rows max in the DOM at one time
   const pageLeads = pagination.paginatedLeads.slice(0, CALLING_TABLE_PAGE_SIZE);
   const isEditingInterestedLead = selectedLead?.status === 'INTERESTED';
+  const isEditingProposalLead = selectedLead?.status === 'PROPOSAL_SHARED';
+  const isEditingFutureLead = selectedLead?.status === 'FUTURE_REQUIREMENT';
 
   return (
     <>
@@ -904,8 +907,9 @@ export function CallingTable({
               )}
 
               {/* 1. Status Selector:
-                  - When editing an INTERESTED lead: HIDE standard cold-calling status dropdown & render dedicated OWNER CLOSING STATUS selector (`ownerSubStatus`) that permanently locks lead out of Fresh Pool.
-                  - Otherwise: render standard Sales Rep cold-calling status dropdown. */}
+                  - When editing an INTERESTED lead: dedicated OWNER CLOSING STATUS selector (`ownerSubStatus`) permanently locked out of Fresh Pool.
+                  - When editing a PROPOSAL_SHARED lead: dedicated 5-option Follow-Up Sub-Status Bar (`Interested`, `Future Requirement`, `Proposal Shared`, `Didn't Receive`, `Switch Off`).
+                  - Otherwise: standard Sales Rep cold-calling status dropdown (with 3-strike guidance when editing `FUTURE_REQUIREMENT`). */}
               {isEditingInterestedLead ? (
                 <div>
                   <div className="flex items-center justify-between gap-2 mb-1.5">
@@ -951,14 +955,138 @@ export function CallingTable({
                     </option>
                   </select>
                 </div>
+              ) : isEditingProposalLead ? (
+                <div data-testid="proposal-followup-status-bar" className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="block text-[11px] font-semibold uppercase tracking-wider text-sky-600 dark:text-sky-400">
+                      Proposal Follow-Up Outcome
+                    </span>
+                    <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                      {(() => {
+                        const count = selectedLead.proposalFollowUpCount || 0;
+                        if (count === 0) return 'Follow-Up #1 · Next +3d';
+                        if (count === 1) return 'Follow-Up #2 · Next +4d';
+                        return 'Follow-Up #3 · Auto-moves to Future Req';
+                      })()}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {(
+                      [
+                        {
+                          value: 'INTERESTED' as LeadStatus,
+                          label: 'Interested',
+                          sublabel: 'Owner Queue',
+                          activeClasses:
+                            'bg-[#E5B842] text-slate-950 border-[#E5B842] ring-1 ring-[#E5B842]/50',
+                          idleClasses:
+                            'bg-amber-400/10 text-amber-800 dark:text-[#E5B842] border-amber-400/35 hover:bg-amber-400/20',
+                        },
+                        {
+                          value: 'FUTURE_REQUIREMENT' as LeadStatus,
+                          label: 'Future Requirement',
+                          sublabel: '+30d Follow-Up',
+                          activeClasses:
+                            'bg-indigo-600 text-white border-indigo-600 ring-1 ring-indigo-500/40',
+                          idleClasses:
+                            'bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 border-indigo-500/30 hover:bg-indigo-500/20',
+                        },
+                        {
+                          value: 'PROPOSAL_SHARED' as LeadStatus,
+                          label: 'Proposal Shared',
+                          sublabel: 'Remain & Escalate',
+                          activeClasses:
+                            'bg-sky-600 text-white border-sky-600 ring-1 ring-sky-500/40',
+                          idleClasses:
+                            'bg-sky-500/10 text-sky-700 dark:text-sky-300 border-sky-500/30 hover:bg-sky-500/20',
+                        },
+                        {
+                          value: 'DIDNT_RECEIVE' as LeadStatus,
+                          label: "Didn't Receive",
+                          sublabel: 'Stays Proposal (+1d)',
+                          activeClasses:
+                            'bg-amber-600 text-white border-amber-600 ring-1 ring-amber-500/40',
+                          idleClasses:
+                            'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30 hover:bg-amber-500/20',
+                        },
+                        {
+                          value: 'SWITCH_OFF' as LeadStatus,
+                          label: 'Switch Off',
+                          sublabel: 'Stays Proposal (+1d)',
+                          activeClasses:
+                            'bg-amber-600 text-white border-amber-600 ring-1 ring-amber-500/40',
+                          idleClasses:
+                            'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30 hover:bg-amber-500/20',
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const isSelected = drawerStatus === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          data-testid={`proposal-substatus-btn-${opt.value}`}
+                          onClick={() => setDrawerStatus(opt.value)}
+                          className={`px-2.5 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                            isSelected ? opt.activeClasses : opt.idleClasses
+                          }`}
+                        >
+                          <div className="text-xs font-semibold leading-tight">
+                            {opt.label}
+                          </div>
+                          <div
+                            className={`text-[10px] font-mono mt-0.5 ${
+                              isSelected
+                                ? 'opacity-90'
+                                : 'text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
+                            {opt.sublabel}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                    Warm lead protection active: selecting{' '}
+                    <span className="font-semibold text-slate-700 dark:text-slate-200">
+                      Didn&apos;t Receive
+                    </span>{' '}
+                    or{' '}
+                    <span className="font-semibold text-slate-700 dark:text-slate-200">
+                      Switch Off
+                    </span>{' '}
+                    keeps this lead in Proposal Shared (+1d follow-up) and never returns it to the Fresh Pool.
+                  </p>
+                </div>
               ) : (
-                <div>
-                  <label
-                    htmlFor="drawer-status-select"
-                    className="block text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5"
-                  >
-                    Status
-                  </label>
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="drawer-status-select"
+                      className="block text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400"
+                    >
+                      Status
+                    </label>
+                    {isEditingFutureLead && (
+                      <span
+                        data-testid="future-req-strike-hint"
+                        className="text-[10px] font-mono text-indigo-600 dark:text-indigo-400"
+                      >
+                        Future Req Strike {Math.min((selectedLead.futureFollowUpCount || 0) + 1, 3)} / 3
+                      </span>
+                    )}
+                  </div>
+                  {isEditingFutureLead && (
+                    <div className="p-2.5 rounded-lg bg-indigo-500/10 border border-indigo-500/25 text-[11px] text-indigo-700 dark:text-indigo-300 leading-relaxed">
+                      3rd follow-up remaining in Future Requirement automatically transitions to{' '}
+                      <strong>Dead Leads</strong>. Marking{' '}
+                      <strong>Didn&apos;t Receive</strong> or{' '}
+                      <strong>Switch Off</strong> keeps this lead in Future Requirement (+1d retry, never returns to Fresh Pool).
+                    </div>
+                  )}
                   <select
                     id="drawer-status-select"
                     data-testid="drawer-status-select"
@@ -977,16 +1105,20 @@ export function CallingTable({
                       Future Requirement (Moves to Future Requirement tab · 30-Day Follow-up)
                     </option>
                     <option value="DIDNT_RECEIVE">
-                      Didn&apos;t Receive (48h Cooldown Retry · Max 10 attempts)
+                      {isEditingFutureLead
+                        ? "Didn't Receive (Keeps in Future Requirement · +1d Retry)"
+                        : "Didn't Receive (48h Cooldown Retry · Max 10 attempts)"}
                     </option>
                     <option value="SWITCH_OFF">
-                      Switch Off (48h Cooldown Retry · Max 3 attempts)
+                      {isEditingFutureLead
+                        ? 'Switch Off (Keeps in Future Requirement · +1d Retry)'
+                        : 'Switch Off (48h Cooldown Retry · Max 3 attempts)'}
                     </option>
                     <option value="NOT_INTERESTED">
-                      Not Interested (Moves to Dead / Closed Out)
+                      Not Interested (Dead Leads · 6-Month Recycle Pool)
                     </option>
                     <option value="NOT_A_SOLAR_COMPANY">
-                      Not a Solar Company (Moves to Dead / Closed Out)
+                      Not a Solar Company (Dead Leads · 6-Month Recycle Pool)
                     </option>
                   </select>
                 </div>

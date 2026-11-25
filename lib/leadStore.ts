@@ -515,10 +515,14 @@ export function chunkArray<T>(arr: T[], size: number): T[][] {
 export function computeOperationalDatesForStatus(
   status: LeadStatus,
   baseDateIso: string
-): { cooldownUntil: string | null; nextFollowUpDate: string | null } {
+): {
+  cooldownUntil: string | null;
+  nextFollowUpDate: string | null;
+  recycleEligibleAt: string | null;
+} {
   const baseMs = new Date(baseDateIso).getTime();
   if (Number.isNaN(baseMs)) {
-    return { cooldownUntil: null, nextFollowUpDate: null };
+    return { cooldownUntil: null, nextFollowUpDate: null, recycleEligibleAt: null };
   }
 
   const cooldownUntil =
@@ -533,7 +537,12 @@ export function computeOperationalDatesForStatus(
     nextFollowUpDate = new Date(baseMs + 30 * 24 * 60 * 60 * 1000).toISOString();
   }
 
-  return { cooldownUntil, nextFollowUpDate };
+  const recycleEligibleAt =
+    status === 'NOT_INTERESTED' || status === 'NOT_A_SOLAR_COMPANY'
+      ? new Date(baseMs + 180 * 24 * 60 * 60 * 1000).toISOString()
+      : null;
+
+  return { cooldownUntil, nextFollowUpDate, recycleEligibleAt };
 }
 
 /**
@@ -694,8 +703,15 @@ export interface SingleLeadDuplicateMatch {
   reason: string;
 }
 
+function extractLast10Digits(raw: string | null | undefined): string {
+  const digits = String(raw || '').replace(/\D/g, '');
+  return digits.length >= 10 ? digits.slice(-10) : digits;
+}
+
 /**
  * Pure duplicate lookup for a single lead against an array of existing leads.
+ * Matches by normalized 10-digit phone number (primary or alt) or normalized company name
+ * (`companyName.trim().toLowerCase()` and `normalizeCompanyName`).
  */
 export function checkSingleLeadDuplicatePure(
   params: {
@@ -707,16 +723,20 @@ export function checkSingleLeadDuplicatePure(
   },
   existingLeads: LeadRecord[]
 ): SingleLeadDuplicateMatch | null {
+  const rawLowerCompany = params.companyName ? params.companyName.trim().toLowerCase() : '';
   const normCompany = params.companyName ? normalizeCompanyName(params.companyName) : '';
-  const cleanPrimary = params.cleanedPrimaryPhone || '';
-  const cleanAlt = params.cleanedAltPhone || '';
+  const cleanPrimary = extractLast10Digits(params.cleanedPrimaryPhone);
+  const cleanAlt = extractLast10Digits(params.cleanedAltPhone);
 
-  if (!normCompany && !cleanPrimary && !cleanAlt) return null;
+  if (!rawLowerCompany && !normCompany && !cleanPrimary && !cleanAlt) return null;
 
   for (const existing of existingLeads) {
+    const exPrimary = extractLast10Digits(existing.phoneNumber);
+    const exAlt = extractLast10Digits(existing.altNumber);
+
     if (
-      cleanPrimary &&
-      (existing.phoneNumber === cleanPrimary || existing.altNumber === cleanPrimary)
+      cleanPrimary.length === 10 &&
+      (exPrimary === cleanPrimary || exAlt === cleanPrimary)
     ) {
       return {
         lead: existing,
@@ -725,8 +745,8 @@ export function checkSingleLeadDuplicatePure(
       };
     }
     if (
-      cleanAlt &&
-      (existing.phoneNumber === cleanAlt || existing.altNumber === cleanAlt)
+      cleanAlt.length === 10 &&
+      (exPrimary === cleanAlt || exAlt === cleanAlt)
     ) {
       return {
         lead: existing,
@@ -734,11 +754,18 @@ export function checkSingleLeadDuplicatePure(
         reason: `Alternative phone ${params.formattedAltPhone || cleanAlt} already belongs to "${existing.companyName}"`,
       };
     }
-    if (normCompany.length >= 3 && existing.companyNameNormalized === normCompany) {
+
+    const exLowerCompany = (existing.companyName || '').trim().toLowerCase();
+    const exNormCompany =
+      existing.companyNameNormalized || normalizeCompanyName(existing.companyName || '');
+    if (
+      (rawLowerCompany.length >= 3 && exLowerCompany === rawLowerCompany) ||
+      (normCompany.length >= 3 && exNormCompany === normCompany)
+    ) {
       return {
         lead: existing,
         matchType: 'COMPANY_NAME',
-        reason: `Normalized company name matches existing record "${existing.companyName}" (${existing.formattedPhone})`,
+        reason: `Company name matches existing record "${existing.companyName}" (${existing.formattedPhone})`,
       };
     }
   }
@@ -747,7 +774,7 @@ export function checkSingleLeadDuplicatePure(
 }
 
 /**
- * Task 2.4: Immediate Firestore + local duplicate check triggered on input blur in AddLeadModal.
+ * Task 2.4: Immediate Firestore (`reachDb/leads`) + local duplicate check triggered on debounce, blur, and submit in AddLeadModal.
  */
 export async function checkSingleLeadDuplicateInFirestore(
   params: {
@@ -764,39 +791,63 @@ export async function checkSingleLeadDuplicateInFirestore(
     combinedMap.set(lead.id, lead);
   }
 
-  const phonesToCheck = [params.cleanedPrimaryPhone, params.cleanedAltPhone].filter(
-    (p): p is string => Boolean(p && p.length === 10)
-  );
+  const phonesToCheck = [
+    extractLast10Digits(params.cleanedPrimaryPhone),
+    extractLast10Digits(params.cleanedAltPhone),
+  ].filter((p): p is string => Boolean(p && p.length === 10));
+
+  const rawLowerCompany = params.companyName ? params.companyName.trim().toLowerCase() : '';
   const normCompany = params.companyName ? normalizeCompanyName(params.companyName) : '';
+  const companyCandidates = Array.from(
+    new Set([normCompany, rawLowerCompany].filter((v) => v.length >= 3))
+  );
 
   const hasConfiguredProject = hasLiveReachFirebaseConfig();
 
-  if (hasConfiguredProject && (phonesToCheck.length > 0 || normCompany.length >= 3)) {
+  if (hasConfiguredProject && (phonesToCheck.length > 0 || companyCandidates.length > 0)) {
     try {
       await Promise.race([
         (async () => {
+          const queries: Promise<void>[] = [];
           if (phonesToCheck.length > 0) {
-            const [snapPrimary, snapAlt] = await Promise.all([
-              getDocs(query(collection(db, 'leads'), where('phoneNumber', 'in', phonesToCheck))),
-              getDocs(query(collection(db, 'leads'), where('altNumber', 'in', phonesToCheck))),
-            ]);
-            snapPrimary.forEach((d) =>
-              combinedMap.set(d.id, { id: d.id, ...(d.data() as Omit<LeadRecord, 'id'>) })
+            queries.push(
+              getDocs(query(collection(db, 'leads'), where('phoneNumber', 'in', phonesToCheck)))
+                .then((snap) => {
+                  snap.forEach((d) =>
+                    combinedMap.set(d.id, { id: d.id, ...(d.data() as Omit<LeadRecord, 'id'>) })
+                  );
+                })
+                .catch(() => {})
             );
-            snapAlt.forEach((d) =>
-              combinedMap.set(d.id, { id: d.id, ...(d.data() as Omit<LeadRecord, 'id'>) })
+            queries.push(
+              getDocs(query(collection(db, 'leads'), where('altNumber', 'in', phonesToCheck)))
+                .then((snap) => {
+                  snap.forEach((d) =>
+                    combinedMap.set(d.id, { id: d.id, ...(d.data() as Omit<LeadRecord, 'id'>) })
+                  );
+                })
+                .catch(() => {})
             );
           }
-          if (normCompany.length >= 3) {
-            const snapComp = await getDocs(
-              query(collection(db, 'leads'), where('companyNameNormalized', '==', normCompany))
-            );
-            snapComp.forEach((d) =>
-              combinedMap.set(d.id, { id: d.id, ...(d.data() as Omit<LeadRecord, 'id'>) })
+          if (companyCandidates.length > 0) {
+            queries.push(
+              getDocs(
+                query(
+                  collection(db, 'leads'),
+                  where('companyNameNormalized', 'in', companyCandidates)
+                )
+              )
+                .then((snap) => {
+                  snap.forEach((d) =>
+                    combinedMap.set(d.id, { id: d.id, ...(d.data() as Omit<LeadRecord, 'id'>) })
+                  );
+                })
+                .catch(() => {})
             );
           }
-        })().catch(() => {}),
-        new Promise<void>((resolve) => setTimeout(resolve, 900)),
+          await Promise.all(queries);
+        })(),
+        new Promise<void>((resolve) => setTimeout(resolve, 1200)),
       ]);
     } catch {
       // Fallback to in-memory index
@@ -817,6 +868,7 @@ const UNCLAIMED_OR_COLD_STATUSES: ReadonlySet<LeadStatus> = new Set<LeadStatus>(
   'DIDNT_RECEIVE',
   'SWITCH_OFF',
   'NOT_INTERESTED',
+  'DEAD_LEAD',
   'DIDNT_RECEIVE_DEAD',
   'SWITCH_OFF_DEAD',
   'NOT_A_SOLAR_COMPANY',
@@ -831,12 +883,7 @@ const ACTIVE_REP_PIPELINE_STATUSES: ReadonlySet<LeadStatus> = new Set<LeadStatus
 ]);
 
 /**
- * Classifies an existing duplicate lead into one of the three collision scenarios:
- * - Scenario A (`SCENARIO_A_UNCLAIMED_OR_COLD`): Lead is in `FRESH`, `DIDNT_RECEIVE`, `SWITCH_OFF`,
- *   `NOT_INTERESTED`, `DIDNT_RECEIVE_DEAD`, `SWITCH_OFF_DEAD` (or has no assigned rep).
- * - Scenario B (`SCENARIO_B_OWNED_BY_SAME_REP`): Lead is owned by the same logged-in sales rep (`assignedRepEmail === currentUser.email`).
- * - Scenario C (`SCENARIO_C_OWNED_BY_ANOTHER_REP`): Lead is owned by another sales rep (`Sales Person A`)
- *   in `PROPOSAL_SHARED`, `FUTURE_REQUIREMENT`, or `INTERESTED` (or `CLOSED_WON`).
+ * Classifies an existing duplicate lead into one of the three legacy collision scenarios.
  */
 export function classifyLeadCollisionScenarioPure(
   existingLead: LeadRecord,
@@ -848,7 +895,6 @@ export function classifyLeadCollisionScenarioPure(
     ownerEmail || (existingLead.assignedRepName && existingLead.assignedRepName.trim())
   );
 
-  // If lead status is in the active pipeline (PROPOSAL_SHARED, FUTURE_REQUIREMENT, INTERESTED, CLOSED_WON)
   if (ACTIVE_REP_PIPELINE_STATUSES.has(existingLead.status)) {
     if (actorEmail && ownerEmail && actorEmail === ownerEmail) {
       return 'SCENARIO_B_OWNED_BY_SAME_REP';
@@ -859,8 +905,6 @@ export function classifyLeadCollisionScenarioPure(
     return 'SCENARIO_A_UNCLAIMED_OR_COLD';
   }
 
-  // If lead is explicitly in an unclaimed or cold status, allow Claim & Update (Scenario A),
-  // unless it is owned by the exact same logged-in sales rep and not FRESH/REVIVED_FRESH
   if (UNCLAIMED_OR_COLD_STATUSES.has(existingLead.status)) {
     return 'SCENARIO_A_UNCLAIMED_OR_COLD';
   }
@@ -872,12 +916,315 @@ export function classifyLeadCollisionScenarioPure(
   return 'SCENARIO_A_UNCLAIMED_OR_COLD';
 }
 
+// =========================================================================
+// Duplicate Detection & Status-Locked Ownership Claiming Rules (+ Add Lead)
+// =========================================================================
+
+export const PROTECTED_DUPLICATE_STATUSES: ReadonlySet<LeadStatus> = new Set<LeadStatus>([
+  'PROPOSAL_SHARED',
+  'INTERESTED',
+  'FUTURE_REQUIREMENT',
+  'NOT_A_SOLAR_COMPANY',
+  'CLOSED_WON',
+]);
+
+export const UNREACHABLE_CLAIMABLE_STATUSES: ReadonlySet<LeadStatus> = new Set<LeadStatus>([
+  'DIDNT_RECEIVE',
+  'SWITCH_OFF',
+]);
+
+export const DEAD_REVIVE_ACTIVE_STATUSES: readonly LeadStatus[] = [
+  'PROPOSAL_SHARED',
+  'INTERESTED',
+  'FUTURE_REQUIREMENT',
+  'NOT_A_SOLAR_COMPANY',
+];
+
+export const UNREACHABLE_CLAIM_TARGET_STATUSES: readonly LeadStatus[] = [
+  'PROPOSAL_SHARED',
+  'INTERESTED',
+  'FUTURE_REQUIREMENT',
+  'NOT_INTERESTED',
+  'NOT_A_SOLAR_COMPANY',
+  'DIDNT_RECEIVE',
+  'SWITCH_OFF',
+];
+
+export type DuplicateOwnershipDecisionKind =
+  | 'CASE_A_BLOCKED_OTHER_OWNER'
+  | 'CASE_A_SAME_REP_OPEN_DRAWER'
+  | 'CASE_B_CLAIMABLE_UNREACHABLE'
+  | 'CASE_C_FRESH_BLOCKED_OTHER_BATCH'
+  | 'CASE_C_FRESH_CLAIMABLE_UNASSIGNED'
+  | 'CASE_C_DEAD_REQUIRES_ACTIVE_STATUS';
+
+export interface DuplicateOwnershipEvaluation {
+  kind: DuplicateOwnershipDecisionKind;
+  canClaim: boolean;
+  canOpenExistingDrawer: boolean;
+  requiresExplicitStatusSelection: boolean;
+  allowedClaimStatuses: readonly LeadStatus[];
+  ownerDisplayLabel: string;
+  statusDisplayLabel: string;
+  bannerTone: 'red' | 'amber' | 'blue';
+  bannerMessage: string;
+}
+
+const HUMAN_STATUS_LABELS: Record<LeadStatus, string> = {
+  FRESH: 'Fresh Pool',
+  REVIVED_FRESH: 'Fresh Pool (Revived)',
+  PROPOSAL_SHARED: 'Proposal Shared',
+  INTERESTED: 'Interested',
+  FUTURE_REQUIREMENT: 'Future Requirement',
+  DIDNT_RECEIVE: "Didn't Receive",
+  SWITCH_OFF: 'Switch Off',
+  NOT_INTERESTED: 'Not Interested',
+  NOT_A_SOLAR_COMPANY: 'Not a Solar Company',
+  CLOSED_WON: 'Closed Won',
+  LEAD_LOST: 'Lead Lost',
+  DEAD_LEAD: 'Dead Lead',
+  DIDNT_RECEIVE_DEAD: "Dead Lead (Didn't Receive)",
+  SWITCH_OFF_DEAD: 'Dead Lead (Switch Off)',
+};
+
+export function formatLeadStatusDisplayLabel(status: LeadStatus): string {
+  return HUMAN_STATUS_LABELS[status] || status;
+}
+
 /**
- * Scenario A (`[Claim & Update Existing Lead]`) & Scenario B (`[Update My Existing Lead Status & Notes]`):
+ * Evaluates strict status-locked duplicate ownership & claiming rules for `+ Add Lead`:
+ *
+ * - **Case A (Protected / Finalized: `PROPOSAL_SHARED`, `INTERESTED`, `FUTURE_REQUIREMENT`, `NOT_A_SOLAR_COMPANY`, `CLOSED_WON`)**:
+ *   1. Owned by another Sales Rep or Owner Queue -> **Blocked completely** (`canClaim = false`).
+ *   2. Owned by the same logged-in rep (or Owner opening Owner Queue) -> **No duplicate created; prompt to open in Call Update Drawer**.
+ *
+ * - **Case B (Unreachable: `DIDNT_RECEIVE`, `SWITCH_OFF`)**:
+ *   - Immediately claimable by any rep regardless of previous rep or active 48h cooldown; requires selecting a new call status.
+ *
+ * - **Case C (`FRESH` / `REVIVED_FRESH` or `NOT_INTERESTED` / `DEAD_LEAD` / `LEAD_LOST` / `*_DEAD`)**:
+ *   - `FRESH` assigned to another rep's active today batch -> **Blocked**.
+ *   - `FRESH` unassigned (or in claiming rep's own batch) -> **Claimable into own queue** without duplicate.
+ *   - `NOT_INTERESTED` / `DEAD_LEAD` -> **Claimable ONLY with an explicit active status** (`PROPOSAL_SHARED`, `INTERESTED`, `FUTURE_REQUIREMENT`, `NOT_A_SOLAR_COMPANY`).
+ */
+export function evaluateDuplicateOwnershipRulePure(params: {
+  existingLead: LeadRecord;
+  currentUser: {
+    email: string;
+    name: string;
+    isOwnerTier?: boolean;
+  } | null;
+  batches?: BatchRecord[];
+  todayDate?: string;
+}): DuplicateOwnershipEvaluation {
+  const { existingLead, currentUser, batches = [], todayDate } = params;
+  const status = existingLead.status;
+  const statusDisplayLabel = formatLeadStatusDisplayLabel(status);
+
+  const actorEmail = (currentUser?.email || '').trim().toLowerCase();
+  const actorName = (currentUser?.name || '').trim();
+  const isOwnerUser = Boolean(currentUser?.isOwnerTier);
+
+  const existingOwnerEmail = (
+    existingLead.repEmail ||
+    existingLead.assignedRepEmail ||
+    existingLead.lastCalledByEmail ||
+    existingLead.createdByEmail ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
+
+  const existingOwnerRawName = (
+    existingLead.lastCalledBy ||
+    existingLead.assignedRepName ||
+    existingLead.lastCalledByName ||
+    existingLead.createdByName ||
+    ''
+  ).trim();
+
+  const formattedOwnerName = existingOwnerRawName
+    ? formatRepName(existingOwnerRawName)
+    : existingOwnerEmail || 'Owner Queue';
+
+  const isSameRepOwner = Boolean(
+    actorEmail &&
+      (existingOwnerEmail || existingOwnerRawName) &&
+      areRepEmailsEquivalentPure(
+        existingOwnerEmail || null,
+        actorEmail,
+        existingOwnerRawName || null,
+        actorName || null
+      )
+  );
+
+  // CASE A: Protected / Finalized Pipeline Status
+  if (PROTECTED_DUPLICATE_STATUSES.has(status)) {
+    // INTERESTED & CLOSED_WON belong to the Owner Closing Queue when viewed by another rep
+    const isOwnerQueueStage = status === 'INTERESTED' || status === 'CLOSED_WON';
+
+    if (isOwnerQueueStage) {
+      if (isOwnerUser) {
+        return {
+          kind: 'CASE_A_SAME_REP_OPEN_DRAWER',
+          canClaim: false,
+          canOpenExistingDrawer: true,
+          requiresExplicitStatusSelection: false,
+          allowedClaimStatuses: [],
+          ownerDisplayLabel: 'Owner Queue',
+          statusDisplayLabel,
+          bannerTone: 'blue',
+          bannerMessage: `Lead already exists in the Owner Queue with status: ${statusDisplayLabel}. Open the existing lead in the Call Update Drawer instead of creating a duplicate.`,
+        };
+      }
+      if (isSameRepOwner && status === 'INTERESTED') {
+        // Still owned by Owner Queue once escalated, block claiming by sales rep
+        return {
+          kind: 'CASE_A_BLOCKED_OTHER_OWNER',
+          canClaim: false,
+          canOpenExistingDrawer: false,
+          requiresExplicitStatusSelection: false,
+          allowedClaimStatuses: [],
+          ownerDisplayLabel: 'Owner Queue',
+          statusDisplayLabel,
+          bannerTone: 'red',
+          bannerMessage: `Lead already exists under Owner Queue with status: ${statusDisplayLabel}. Cannot be claimed.`,
+        };
+      }
+      const ownerLabel =
+        status === 'INTERESTED' ? 'Owner Queue' : formattedOwnerName || 'Owner Queue';
+      return {
+        kind: 'CASE_A_BLOCKED_OTHER_OWNER',
+        canClaim: false,
+        canOpenExistingDrawer: false,
+        requiresExplicitStatusSelection: false,
+        allowedClaimStatuses: [],
+        ownerDisplayLabel: ownerLabel,
+        statusDisplayLabel,
+        bannerTone: 'red',
+        bannerMessage: `Lead already exists under ${ownerLabel} with status: ${statusDisplayLabel}. Cannot be claimed.`,
+      };
+    }
+
+    // PROPOSAL_SHARED, FUTURE_REQUIREMENT, NOT_A_SOLAR_COMPANY
+    if (isSameRepOwner) {
+      return {
+        kind: 'CASE_A_SAME_REP_OPEN_DRAWER',
+        canClaim: false,
+        canOpenExistingDrawer: true,
+        requiresExplicitStatusSelection: false,
+        allowedClaimStatuses: [],
+        ownerDisplayLabel: formattedOwnerName,
+        statusDisplayLabel,
+        bannerTone: 'blue',
+        bannerMessage: `Lead already exists in your account with status: ${statusDisplayLabel}. Open and update the existing lead directly in the Call Update Drawer.`,
+      };
+    }
+
+    return {
+      kind: 'CASE_A_BLOCKED_OTHER_OWNER',
+      canClaim: false,
+      canOpenExistingDrawer: false,
+      requiresExplicitStatusSelection: false,
+      allowedClaimStatuses: [],
+      ownerDisplayLabel: formattedOwnerName,
+      statusDisplayLabel,
+      bannerTone: 'red',
+      bannerMessage: `Lead already exists under ${formattedOwnerName} with status: ${statusDisplayLabel}. Cannot be claimed.`,
+    };
+  }
+
+  // CASE B: Unreachable (DIDNT_RECEIVE or SWITCH_OFF) — immediately claimable regardless of previous rep or 48h cooldown
+  if (UNREACHABLE_CLAIMABLE_STATUSES.has(status)) {
+    return {
+      kind: 'CASE_B_CLAIMABLE_UNREACHABLE',
+      canClaim: true,
+      canOpenExistingDrawer: false,
+      requiresExplicitStatusSelection: true,
+      allowedClaimStatuses: UNREACHABLE_CLAIM_TARGET_STATUSES,
+      ownerDisplayLabel: existingOwnerRawName ? formattedOwnerName : 'Unreachable Pool',
+      statusDisplayLabel,
+      bannerTone: 'amber',
+      bannerMessage: `Existing lead found (Status: ${statusDisplayLabel}). You can claim this lead into your account and log your new call status.`,
+    };
+  }
+
+  // CASE C (Part 1): FRESH or REVIVED_FRESH
+  if (status === 'FRESH' || status === 'REVIVED_FRESH') {
+    const activeBatch = batches.find((b) => {
+      if (b.status === 'CLOSED') return false;
+      if (todayDate && b.date !== todayDate) return false;
+      return (
+        (existingLead.assignedBatchId && b.batchId === existingLead.assignedBatchId) ||
+        (Array.isArray(b.leadIds) && b.leadIds.includes(existingLead.id))
+      );
+    });
+
+    const isClaimedByAnotherRepToday = Boolean(
+      activeBatch &&
+        activeBatch.status === 'IN_PROGRESS' &&
+        activeBatch.claimedByEmail &&
+        (!actorEmail ||
+          !areRepEmailsEquivalentPure(
+            activeBatch.claimedByEmail,
+            actorEmail,
+            activeBatch.claimedByName,
+            actorName
+          ))
+    );
+
+    if (isClaimedByAnotherRepToday && activeBatch) {
+      const batchOwnerLabel = activeBatch.claimedByName
+        ? formatRepName(activeBatch.claimedByName)
+        : activeBatch.claimedByEmail || 'Another Sales Rep';
+      return {
+        kind: 'CASE_C_FRESH_BLOCKED_OTHER_BATCH',
+        canClaim: false,
+        canOpenExistingDrawer: false,
+        requiresExplicitStatusSelection: false,
+        allowedClaimStatuses: [],
+        ownerDisplayLabel: `${batchOwnerLabel} (Batch #${activeBatch.batchNumber})`,
+        statusDisplayLabel,
+        bannerTone: 'red',
+        bannerMessage: `Lead is already in the active fresh pool and assigned to ${batchOwnerLabel}'s Batch #${activeBatch.batchNumber} today. Cannot be claimed.`,
+      };
+    }
+
+    return {
+      kind: 'CASE_C_FRESH_CLAIMABLE_UNASSIGNED',
+      canClaim: true,
+      canOpenExistingDrawer: false,
+      requiresExplicitStatusSelection: true,
+      allowedClaimStatuses: UNREACHABLE_CLAIM_TARGET_STATUSES,
+      ownerDisplayLabel: activeBatch
+        ? `Unassigned (Batch #${activeBatch.batchNumber})`
+        : 'Unassigned Fresh Pool',
+      statusDisplayLabel,
+      bannerTone: 'blue',
+      bannerMessage:
+        'Lead is already in the active fresh pool (unassigned). You can claim this existing lead directly into your queue and log your call status without creating a duplicate.',
+    };
+  }
+
+  // CASE C (Part 2): NOT_INTERESTED / DEAD_LEAD (and LEAD_LOST / *_DEAD)
+  return {
+    kind: 'CASE_C_DEAD_REQUIRES_ACTIVE_STATUS',
+    canClaim: true,
+    canOpenExistingDrawer: false,
+    requiresExplicitStatusSelection: true,
+    allowedClaimStatuses: DEAD_REVIVE_ACTIVE_STATUSES,
+    ownerDisplayLabel: existingOwnerRawName ? formattedOwnerName : 'Dead / Inactive Pool',
+    statusDisplayLabel,
+    bannerTone: 'amber',
+    bannerMessage: `Existing lead found (Status: ${statusDisplayLabel}). You can claim this lead only by logging a new active status (Proposal Shared, Interested, Future Requirement, or Not a Solar Company).`,
+  };
+}
+
+/**
+ * Claim or Update Existing Lead (Cases B & C):
  * Updates the existing lead document in place without creating a duplicate.
- * - Sets `status` to the newly selected status (`PROPOSAL_SHARED`, `INTERESTED`, etc.).
- * - Assigns `assignedRepEmail = currentUser.email` and `assignedRepName = currentUser.name`.
- * - Appends the call note and updates `lastCalledDate = nowIso`.
+ * - Transfers ownership to the claiming rep (`repEmail`, `assignedRepEmail`, `assignedRepName`, `lastCalledBy`).
+ * - Clears `assignedBatchId: null` and `cooldownUntil` (`null` for active/non-cooldown outcomes, or `null` when claiming unreachable leads unless overridden).
+ * - Increments `callAttempts` and applies the newly selected status and follow-up / recycle schedule.
  */
 export function applyClaimOrUpdateExistingLeadPure(
   existingLead: LeadRecord,
@@ -890,28 +1237,31 @@ export function applyClaimOrUpdateExistingLeadPure(
     city?: string | null;
     email?: string | null;
     nowIso?: string;
+    clearCooldown?: boolean;
   }
 ): LeadRecord {
   const nowIso = params.nowIso || new Date().toISOString();
   const repEmail = params.currentUser.email.trim().toLowerCase();
-  const repName = params.currentUser.name.split(' (')[0].trim() || 'Sales Rep';
+  const rawRepName =
+    params.currentUser.name.split(' (')[0].trim() || 'Sales Rep';
+  const shortRepName = formatRepName(rawRepName);
   const trimmedNote = (params.noteText || '').trim();
-  const { cooldownUntil, nextFollowUpDate } = computeOperationalDatesForStatus(
-    params.newStatus,
-    nowIso
-  );
+  const { cooldownUntil: computedCooldown, nextFollowUpDate, recycleEligibleAt } =
+    computeOperationalDatesForStatus(params.newStatus, nowIso);
+
+  const finalCooldownUntil = params.clearCooldown ? null : computedCooldown;
 
   const appendedNotes = trimmedNote
     ? existingLead.notes && !existingLead.notes.startsWith('Ingested via')
       ? `${existingLead.notes} | ${trimmedNote}`
       : trimmedNote
-    : existingLead.notes || `Updated status to ${params.newStatus} by ${repName}`;
+    : existingLead.notes || `Updated status to ${params.newStatus} by ${shortRepName}`;
 
   const logEntry = {
     id: `log-${Date.now()}`,
     timestamp: nowIso,
     repEmail,
-    repName,
+    repName: shortRepName,
     previousStatus: existingLead.status,
     newStatus: params.newStatus,
     note: trimmedNote || `Claimed & updated to ${params.newStatus}`,
@@ -924,11 +1274,15 @@ export function applyClaimOrUpdateExistingLeadPure(
     city: params.city || existingLead.city || null,
     email: params.email || existingLead.email || null,
     status: params.newStatus,
+    assignedBatchId: null,
     assignedRepEmail: repEmail,
-    assignedRepName: repName,
+    assignedRepName: rawRepName,
+    repEmail,
+    lastCalled: nowIso,
     lastCalledDate: nowIso,
+    lastCalledBy: shortRepName,
     lastCalledByEmail: repEmail,
-    lastCalledByName: repName,
+    lastCalledByName: rawRepName,
     callAttempts: (existingLead.callAttempts || 0) + 1,
     callCount: (existingLead.callCount ?? existingLead.callAttempts ?? 0) + 1,
     didntReceiveCount:
@@ -954,9 +1308,11 @@ export function applyClaimOrUpdateExistingLeadPure(
         ? 'WON'
         : existingLead.ownerSubStatus || null,
     ownerCallAttempts: existingLead.ownerCallAttempts || 0,
-    cooldownUntil,
+    cooldownUntil: finalCooldownUntil,
     nextFollowUpDate,
+    recycleEligibleAt,
     notes: appendedNotes,
+    lastCallNotes: trimmedNote || existingLead.lastCallNotes || null,
     callHistory: [...(existingLead.callHistory || []), logEntry],
     updatedAt: nowIso,
   };
@@ -1385,6 +1741,11 @@ export function buildLeadCallStatusUpdatePayloadPure(params: {
         ? increment(1)
         : existing.switchOffCount || 0,
     cooldownUntil,
+    nextFollowUpDate: params.updatedLead.nextFollowUpDate ?? null,
+    proposalFollowUpCount: params.updatedLead.proposalFollowUpCount ?? 0,
+    futureFollowUpCount: params.updatedLead.futureFollowUpCount ?? 0,
+    recycleEligibleAt: params.updatedLead.recycleEligibleAt ?? null,
+    lastWarmSubStatus: params.updatedLead.lastWarmSubStatus ?? null,
     updatedAt: nowIso,
   };
 }
@@ -1599,12 +1960,15 @@ export function doesLeadMatchInterestedSubFilterPure(
 
 export type WorkspaceFilterTab =
   | 'TO_CALL_TODAY'
+  | 'MISSED_TO_CALL'
   | 'FRESH'
   | 'ALL_LEADS'
   | 'PROPOSAL_SHARED'
   | 'FUTURE_REQUIREMENT'
   | 'INTERESTED'
   | 'CALLS_DIALED_TODAY'
+  | 'CLOSED_WON'
+  | 'DEAD_LEADS'
   | 'DEAD_CLOSED_OUT';
 
 export interface WorkspaceTableFilterParams {
@@ -1629,8 +1993,15 @@ export interface WorkspaceTableFilterResult {
   emptyStateMessage: string;
 }
 
+const DEAD_LEADS_ONLY_STATUSES_SET: ReadonlySet<LeadStatus> = new Set<LeadStatus>([
+  'DEAD_LEAD',
+  'NOT_INTERESTED',
+  'NOT_A_SOLAR_COMPANY',
+]);
+
 const DEAD_CLOSED_STATUSES_SET: ReadonlySet<LeadStatus> = new Set<LeadStatus>([
   'LEAD_LOST',
+  'DEAD_LEAD',
   'NOT_INTERESTED',
   'NOT_A_SOLAR_COMPANY',
   'SWITCH_OFF_DEAD',
@@ -1705,13 +2076,19 @@ export function filterAndSortWorkspaceTableLeadsPure(
     isOwner,
     userEmail,
     todayDate,
-    nowIso,
+    nowIso: rawNowIso,
     dateFilter = null,
     selectedBatchIdFilter = null,
     selectedRepEmailFilter = null,
     interestedSubFilter = 'ALL',
     searchQuery = '',
   } = params;
+
+  const nowIso =
+    rawNowIso ||
+    (/^\d{4}-\d{2}-\d{2}$/.test(todayDate)
+      ? `${todayDate}T12:00:00.000Z`
+      : new Date().toISOString());
 
   const userEmailLower = String(userEmail || '').trim().toLowerCase();
   const repFilterLower =
@@ -1741,8 +2118,8 @@ export function filterAndSortWorkspaceTableLeadsPure(
       ) || null
     : null;
 
-  // TAB 0: 🔥 To-Call Today (Strictly Warm Follow-Ups: PROPOSAL_SHARED & FUTURE_REQUIREMENT due today or overdue)
-  // NEVER displays DIDNT_RECEIVE, SWITCH_OFF, or FRESH leads—even if their cooldown has expired.
+  // TAB 0A: 🔥 To-Call Today (Strictly Warm Follow-Ups due TODAY: PROPOSAL_SHARED & FUTURE_REQUIREMENT)
+  // NEVER displays DIDNT_RECEIVE, SWITCH_OFF, or FRESH leads, and moves overdue (< todayDate) leads to ⚠️ Missed to Call.
   if (tab === 'TO_CALL_TODAY') {
     const priorityLeads = leads.filter((lead) => {
       if (
@@ -1769,9 +2146,9 @@ export function filterAndSortWorkspaceTableLeadsPure(
 
       if (!belongsToRep) return false;
 
-      // Due for follow-up today or overdue
+      // Due strictly today (or no follow-up date scheduled yet). Overdue (< todayDate) moves to ⚠️ Missed to Call.
       if (!lead.nextFollowUpDate) return true;
-      return lead.nextFollowUpDate.slice(0, 10) <= todayDate;
+      return lead.nextFollowUpDate.slice(0, 10) === todayDate;
     });
 
     const sortedPriority = [...priorityLeads].sort((a, b) => {
@@ -1792,7 +2169,60 @@ export function filterAndSortWorkspaceTableLeadsPure(
       todayActiveBatches,
       repClaimedTodayBatch,
       emptyStateMessage:
-        'No due Proposal Shared or Future Requirement follow-ups for today. Proceed to Today’s Batch / Fresh.',
+        'No Proposal Shared or Future Requirement follow-ups scheduled for today. Check ⚠️ Missed to Call or Today’s Batch / Fresh.',
+    };
+  }
+
+  // TAB 0B: ⚠️ Missed to Call (Overdue Follow-Ups: PROPOSAL_SHARED & FUTURE_REQUIREMENT where nextFollowUpDate < todayDate)
+  if (tab === 'MISSED_TO_CALL') {
+    const missedLeads = leads.filter((lead) => {
+      if (
+        lead.status !== 'PROPOSAL_SHARED' &&
+        lead.status !== 'FUTURE_REQUIREMENT'
+      ) {
+        return false;
+      }
+
+      if (!matchesSearchQueryOnLead(lead, q)) return false;
+
+      const belongsToRep = isOwner
+        ? !repFilterLower ||
+          areRepEmailsEquivalentPure(
+            lead.assignedRepEmail || lead.lastCalledByEmail,
+            repFilterLower,
+            lead.assignedRepName || lead.lastCalledByName
+          )
+        : areRepEmailsEquivalentPure(
+            lead.assignedRepEmail || lead.lastCalledByEmail,
+            userEmailLower,
+            lead.assignedRepName || lead.lastCalledByName
+          );
+
+      if (!belongsToRep) return false;
+
+      // Strictly yesterday or earlier (< todayDate)
+      if (!lead.nextFollowUpDate) return false;
+      return lead.nextFollowUpDate.slice(0, 10) < todayDate;
+    });
+
+    const sortedMissed = [...missedLeads].sort((a, b) => {
+      const rank = (l: LeadRecord) => {
+        if (l.status === 'PROPOSAL_SHARED') return 1;
+        if (l.status === 'FUTURE_REQUIREMENT') return 2;
+        return 3;
+      };
+      const rDiff = rank(a) - rank(b);
+      if (rDiff !== 0) return rDiff;
+      const dateA = a.nextFollowUpDate || a.lastCalledDate || '';
+      const dateB = b.nextFollowUpDate || b.lastCalledDate || '';
+      return String(dateA).localeCompare(String(dateB));
+    });
+
+    return {
+      filteredLeads: sortedMissed,
+      todayActiveBatches,
+      repClaimedTodayBatch,
+      emptyStateMessage: 'Zero missed follow-up calls. All overdue warm leads are caught up.',
     };
   }
 
@@ -1915,7 +2345,87 @@ export function filterAndSortWorkspaceTableLeadsPure(
     };
   }
 
-  // TAB: Dead / Closed Out (`DEAD_CLOSED_OUT` — Top Metric Card Inspector)
+  // TAB: Closed Won (Clients) (`CLOSED_WON` — Top Metric Card Inspector)
+  if (tab === 'CLOSED_WON') {
+    const wonLeads = leads.filter((lead) => {
+      if (lead.status !== 'CLOSED_WON') return false;
+      if (!matchesSearchQueryOnLead(lead, q)) return false;
+      if (!doesLeadMatchWorkspaceDateFilterPure(lead, dateFilter, nowIso)) {
+        return false;
+      }
+
+      if (!isOwner) {
+        return areRepEmailsEquivalentPure(
+          lead.assignedRepEmail || lead.lastCalledByEmail,
+          userEmailLower,
+          lead.assignedRepName || lead.lastCalledByName
+        );
+      }
+      if (repFilterLower) {
+        return areRepEmailsEquivalentPure(
+          lead.assignedRepEmail || lead.lastCalledByEmail,
+          repFilterLower,
+          lead.assignedRepName || lead.lastCalledByName
+        );
+      }
+      return true;
+    });
+
+    const sortedWon = [...wonLeads].sort((a, b) =>
+      String(b.closedWonAt || b.updatedAt || '').localeCompare(
+        String(a.closedWonAt || a.updatedAt || '')
+      )
+    );
+
+    return {
+      filteredLeads: sortedWon,
+      todayActiveBatches,
+      repClaimedTodayBatch,
+      emptyStateMessage: 'No Closed Won (Clients) in the selected range.',
+    };
+  }
+
+  // TAB: Dead Leads (`DEAD_LEADS` — strictly DEAD_LEAD, NOT_INTERESTED, NOT_A_SOLAR_COMPANY)
+  if (tab === 'DEAD_LEADS') {
+    const deadOnlyLeads = leads.filter((lead) => {
+      if (!DEAD_LEADS_ONLY_STATUSES_SET.has(lead.status)) return false;
+      if (!matchesSearchQueryOnLead(lead, q)) return false;
+      if (!doesLeadMatchWorkspaceDateFilterPure(lead, dateFilter, nowIso)) {
+        return false;
+      }
+
+      if (!isOwner) {
+        return areRepEmailsEquivalentPure(
+          lead.assignedRepEmail || lead.lastCalledByEmail,
+          userEmailLower,
+          lead.assignedRepName || lead.lastCalledByName
+        );
+      }
+      if (repFilterLower) {
+        return areRepEmailsEquivalentPure(
+          lead.assignedRepEmail || lead.lastCalledByEmail,
+          repFilterLower,
+          lead.assignedRepName || lead.lastCalledByName
+        );
+      }
+      return true;
+    });
+
+    const sortedDeadOnly = [...deadOnlyLeads].sort((a, b) =>
+      String(b.lastCalledDate || b.updatedAt || '').localeCompare(
+        String(a.lastCalledDate || a.updatedAt || '')
+      )
+    );
+
+    return {
+      filteredLeads: sortedDeadOnly,
+      todayActiveBatches,
+      repClaimedTodayBatch,
+      emptyStateMessage: 'No Dead Leads in the selected range.',
+    };
+  }
+
+  // TAB: Dead / Closed Out (`DEAD_CLOSED_OUT` — Legacy Combined Inspector)
   if (tab === 'DEAD_CLOSED_OUT') {
     const deadLeads = leads.filter((lead) => {
       if (!DEAD_CLOSED_STATUSES_SET.has(lead.status)) return false;

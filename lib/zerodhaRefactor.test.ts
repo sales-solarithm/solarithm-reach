@@ -82,7 +82,7 @@ describe('Comprehensive Cleanup: Minimalist Zerodha-Style Refactor', () => {
       true
     );
 
-    // When no leads exist, all 6 Owner metrics (including callsDialedToday) must be 0
+    // When no leads exist, all Owner metrics (including callsDialedToday, closedWonClients, deadLeads) must be 0
     const emptyOwnerMetrics = computeOwnerMetricStripPure([], INITIAL_AUTHORIZED_USERS);
     assert.deepEqual(emptyOwnerMetrics, {
       totalFreshPool: 0,
@@ -90,10 +90,12 @@ describe('Comprehensive Cleanup: Minimalist Zerodha-Style Refactor', () => {
       interestedOwnerQueue: 0,
       futureRequirement: 0,
       callsDialedToday: 0,
+      closedWonClients: 0,
+      deadLeads: 0,
       deadClosedOut: 0,
     });
 
-    // When no leads or batches exist, all 4 Sales Rep metrics (including myCallsToday) must be 0
+    // When no leads or batches exist, all Sales Rep metrics (including myCallsToday & interestedCount) must be 0
     const emptySalesMetrics = computeSalesRepMetricStripPure(
       [],
       [],
@@ -104,6 +106,7 @@ describe('Comprehensive Cleanup: Minimalist Zerodha-Style Refactor', () => {
       myCallsToday: 0,
       proposalsPendingFollowUp: 0,
       futureRequirementsDue: 0,
+      interestedCount: 0,
     });
 
     // When a Sales Rep adds/calls a lead today, myCallsToday and callsDialedToday increment dynamically

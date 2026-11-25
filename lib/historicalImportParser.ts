@@ -740,6 +740,8 @@ export function buildLeadRecordFromSanitizedRowPure(
   options?: {
     id?: string;
     importBatchId?: string;
+    importFileName?: string | null;
+    importedAt?: string | null;
     employees?: EmployeeMatchCandidate[];
     uploaderUser?: { email: string; name: string } | null;
     nowIso?: string;
@@ -869,6 +871,7 @@ export function buildLeadRecordFromSanitizedRowPure(
     city: item.city?.trim() || null,
     email: item.email?.trim() || null,
     status: finalStatus,
+    source: 'excel',
     assignedBatchId: null,
     assignedRepEmail,
     assignedRepName,
@@ -901,6 +904,8 @@ export function buildLeadRecordFromSanitizedRowPure(
     remarksTimestamp: remarksText ? remarksTimestamp : null,
     callHistory,
     importBatchId: options?.importBatchId || null,
+    importFileName: options?.importFileName || null,
+    importedAt: options?.importedAt || (options?.importBatchId ? nowIso : null),
   });
 }
 

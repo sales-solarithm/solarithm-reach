@@ -10,6 +10,8 @@ export interface OwnerMetricStripData {
   interestedOwnerQueue: number;
   futureRequirement: number;
   callsDialedToday: number;
+  closedWonClients: number;
+  deadLeads: number;
   deadClosedOut: number;
   totalAllLeads?: number;
 }
@@ -103,6 +105,8 @@ export function computeOwnerMetricStripPure(
   let proposalsShared = 0;
   let interestedOwnerQueue = 0;
   let futureRequirement = 0;
+  let closedWonClients = 0;
+  let deadLeads = 0;
   let deadClosedOut = 0;
 
   for (const lead of leads) {
@@ -121,13 +125,20 @@ export function computeOwnerMetricStripPure(
       interestedOwnerQueue++;
     } else if (lead.status === 'FUTURE_REQUIREMENT') {
       futureRequirement++;
+    } else if (lead.status === 'CLOSED_WON') {
+      closedWonClients++;
+      deadClosedOut++;
+    } else if (
+      lead.status === 'DEAD_LEAD' ||
+      lead.status === 'NOT_INTERESTED' ||
+      lead.status === 'NOT_A_SOLAR_COMPANY'
+    ) {
+      deadLeads++;
+      deadClosedOut++;
     } else if (
       lead.status === 'LEAD_LOST' ||
-      lead.status === 'NOT_INTERESTED' ||
-      lead.status === 'NOT_A_SOLAR_COMPANY' ||
       lead.status === 'SWITCH_OFF_DEAD' ||
-      lead.status === 'DIDNT_RECEIVE_DEAD' ||
-      lead.status === 'CLOSED_WON'
+      lead.status === 'DIDNT_RECEIVE_DEAD'
     ) {
       deadClosedOut++;
     }
@@ -176,6 +187,8 @@ export function computeOwnerMetricStripPure(
     interestedOwnerQueue,
     futureRequirement,
     callsDialedToday,
+    closedWonClients,
+    deadLeads,
     deadClosedOut,
   };
 }

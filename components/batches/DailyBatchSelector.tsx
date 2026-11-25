@@ -36,6 +36,7 @@ import {
 } from '@/lib/employeeQueries';
 import { CANONICAL_NEXUS_EMPLOYEES } from '@/lib/authService';
 import { areRepEmailsEquivalentPure } from '@/lib/dailyStatsService';
+import { computeConsistentBatchCountsPure } from '@/lib/batchGenerator';
 import { formatRepName } from '@/lib/utils';
 
 interface DailyBatchSelectorProps {
@@ -194,8 +195,8 @@ export function DailyBatchSelector({
     return () => unsubscribe?.();
   }, [todayDate, onSyncBatchesFromFirestore]);
 
-  // Helper to compute live remaining FRESH leads in a given batch (accurate in both full-memory and 50-row paged mode)
-  const getBatchRemainingFreshLeadsCount = useMemo(() => {
+  // Compute strictly consistent batch counters where remainingFreshLeads + dialedInBatch === totalLeads
+  const getConsistentBatchCounts = useMemo(() => {
     const freshByBatchId = new Map<string, number>();
     for (const l of leads) {
       if (
@@ -209,37 +210,16 @@ export function DailyBatchSelector({
       }
     }
 
-    return (batch: DailyBatchDocument): number => {
+    return (batch: DailyBatchDocument) => {
       const total = batch.totalLeads ?? batch.leadIds?.length ?? 0;
-      const dialed = batch.completedCallsCount || 0;
-      const counterRemaining =
-        batch.remainingLeads !== undefined
-          ? batch.remainingLeads
-          : Math.max(0, total - dialed);
-
-      const liveFresh = freshByBatchId.get(batch.batchId);
-      if (liveFresh !== undefined && leads.length >= total && total > 0) {
-        return liveFresh;
-      }
-      return Math.max(liveFresh ?? 0, counterRemaining);
+      const liveFreshCount = freshByBatchId.get(batch.batchId);
+      const hasFullLeadsInMemory = total > 0 && leads.length >= total;
+      return computeConsistentBatchCountsPure(batch, {
+        liveFreshCount,
+        hasFullLeadsInMemory,
+      });
     };
   }, [leads]);
-
-  const getBatchDialedCallsCount = useMemo(() => {
-    return (batch: DailyBatchDocument): number => {
-      const total = batch.totalLeads ?? batch.leadIds?.length ?? 0;
-      const remaining = getBatchRemainingFreshLeadsCount(batch);
-      const rawCompleted = batch.completedCallsCount || 0;
-      if (total > 0 && remaining <= total) {
-        const derivedFromRemaining = Math.max(0, total - remaining);
-        // Never display an inflated completedCallsCount that exceeds (total - remaining)
-        if (rawCompleted > derivedFromRemaining && remaining > 0) {
-          return derivedFromRemaining;
-        }
-      }
-      return rawCompleted;
-    };
-  }, [getBatchRemainingFreshLeadsCount]);
 
   // Check if current Sales Rep has already claimed 1 batch for today
   const myActiveClaimedBatch = useMemo(() => {
@@ -283,10 +263,10 @@ export function DailyBatchSelector({
       (b) => b.date === todayDate && b.status !== 'CLOSED'
     );
     return activeTodayBatches.reduce(
-      (sum, b) => sum + getBatchRemainingFreshLeadsCount(b),
+      (sum, b) => sum + getConsistentBatchCounts(b).remainingFreshLeads,
       0
     );
-  }, [batches, todayDate, getBatchRemainingFreshLeadsCount]);
+  }, [batches, todayDate, getConsistentBatchCounts]);
 
   const handleLockAndClaim = async (batch: DailyBatchDocument, overrideEmail?: string) => {
     setClaimError(null);
@@ -381,12 +361,12 @@ export function DailyBatchSelector({
     }
   };
 
-  const myActiveBatchRemainingCount = myActiveClaimedBatch
-    ? getBatchRemainingFreshLeadsCount(myActiveClaimedBatch)
-    : 0;
-  const myActiveBatchDialedCount = myActiveClaimedBatch
-    ? getBatchDialedCallsCount(myActiveClaimedBatch)
-    : 0;
+  const myActiveBatchCounts = myActiveClaimedBatch
+    ? getConsistentBatchCounts(myActiveClaimedBatch)
+    : { totalLeads: 0, remainingFreshLeads: 0, dialedInBatch: 0 };
+  const myActiveBatchRemainingCount = myActiveBatchCounts.remainingFreshLeads;
+  const myActiveBatchDialedCount = myActiveBatchCounts.dialedInBatch;
+  const myActiveBatchTotalCount = myActiveBatchCounts.totalLeads;
 
   return (
     <section
@@ -468,7 +448,7 @@ export function DailyBatchSelector({
               <strong className="font-mono tabular-nums">
                 {myActiveBatchDialedCount.toLocaleString()}
               </strong>{' '}
-              / {(myActiveClaimedBatch.totalLeads ?? myActiveClaimedBatch.leadIds?.length ?? 0).toLocaleString()} Leads
+              / {myActiveBatchTotalCount.toLocaleString()} Leads
             </p>
           </div>
 
@@ -506,8 +486,11 @@ export function DailyBatchSelector({
               const isAvailable = batch.status === 'AVAILABLE';
               const isInProgress = batch.status === 'IN_PROGRESS';
               const isClosed = batch.status === 'CLOSED';
-              const totalLeadsCount = batch.totalLeads ?? batch.leadIds?.length ?? 0;
-              const remainingFreshCount = getBatchRemainingFreshLeadsCount(batch);
+              const {
+                totalLeads: totalLeadsCount,
+                remainingFreshLeads: remainingFreshCount,
+                dialedInBatch: dialedCallsCount,
+              } = getConsistentBatchCounts(batch);
               const claimedTimeLabel = formatBatchClaimTimePure(batch.claimedAt);
               const claimedStatusLabel = formatBatchClaimStatusLabelPure(batch);
 
@@ -670,7 +653,7 @@ export function DailyBatchSelector({
                           </span>
                         )}
                         <span className="ml-2 font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                          · {getBatchDialedCallsCount(batch).toLocaleString()} /{' '}
+                          · {dialedCallsCount.toLocaleString()} /{' '}
                           {totalLeadsCount.toLocaleString()} dialed
                         </span>
                       </div>

@@ -32,7 +32,7 @@ export function MetricCards({
       <section
         aria-label="Owner Status Metric Strip"
         data-testid="owner-metric-strip"
-        className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 sm:gap-3"
+        className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-7 gap-2.5 sm:gap-3"
       >
         {/* 1. Total Fresh Pool */}
         <div
@@ -124,21 +124,39 @@ export function MetricCards({
           </div>
         </div>
 
-        {/* 6. Dead / Closed Out */}
+        {/* 6. Closed Won (Clients) */}
         <div
-          data-testid="owner-dead-closed-metric-tile"
-          onClick={() => onSelectStatusFilter?.('DEAD_CLOSED_OUT')}
+          data-testid="owner-closed-won-metric-tile"
+          onClick={() => onSelectStatusFilter?.('CLOSED_WON')}
           className={`p-2.5 sm:p-3.5 rounded-xl bg-white dark:bg-[#11141B] border cursor-pointer transition-colors min-w-0 ${
-            activeStatusFilter === 'DEAD_CLOSED_OUT'
-              ? 'border-red-500/70 ring-1 ring-red-500/30'
+            activeStatusFilter === 'CLOSED_WON'
+              ? 'border-emerald-500 ring-1 ring-emerald-500/35 bg-emerald-500/[0.04]'
+              : 'border-emerald-500/30 hover:border-emerald-500/60'
+          }`}
+        >
+          <div className="text-[10px] sm:text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 truncate">
+            Closed Won (Clients)
+          </div>
+          <div className="text-lg sm:text-xl font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400 mt-0.5 sm:mt-1">
+            {ownerMetrics.closedWonClients.toLocaleString()}
+          </div>
+        </div>
+
+        {/* 7. Dead Leads */}
+        <div
+          data-testid="owner-dead-leads-metric-tile"
+          onClick={() => onSelectStatusFilter?.('DEAD_LEADS')}
+          className={`p-2.5 sm:p-3.5 rounded-xl bg-white dark:bg-[#11141B] border cursor-pointer transition-colors min-w-0 ${
+            activeStatusFilter === 'DEAD_LEADS'
+              ? 'border-red-500/70 ring-1 ring-red-500/30 bg-red-500/[0.03]'
               : 'border-slate-200 dark:border-white/10 hover:border-slate-300 dark:hover:border-white/20'
           }`}
         >
           <div className="text-[10px] sm:text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate">
-            Dead / Closed Out
+            Dead Leads
           </div>
-          <div className="text-lg sm:text-xl font-bold font-mono tabular-nums text-slate-600 dark:text-slate-300 mt-0.5 sm:mt-1">
-            {ownerMetrics.deadClosedOut.toLocaleString()}
+          <div className="text-lg sm:text-xl font-bold font-mono tabular-nums text-red-600 dark:text-red-400 mt-0.5 sm:mt-1">
+            {ownerMetrics.deadLeads.toLocaleString()}
           </div>
         </div>
       </section>

@@ -75,6 +75,7 @@ import {
   partitionFreshLeadsEquallyForActiveRepsPure,
 } from '@/lib/batchGenerator';
 import { clearAllReachLocalStorageCaches } from '@/components/admin/WipeDataButton';
+import { SelectiveImportWipeResult } from '@/lib/importBatchService';
 import {
   filterAndSortReachSalesRepsPure,
   getActiveSalesReps,
@@ -124,7 +125,7 @@ export default function DashboardPage() {
     'OUTREACH' | 'ANALYTICS'
   >('OUTREACH');
   const [analyticsDatePreset, setAnalyticsDatePreset] =
-    useState<AnalyticsDatePreset>('ALL_TIME');
+    useState<AnalyticsDatePreset>('TODAY');
   const [customStartDate, setCustomStartDate] = useState<string>(() => {
     const d = new Date();
     d.setUTCDate(d.getUTCDate() - 29);
@@ -536,6 +537,8 @@ export default function DashboardPage() {
       interestedOwnerQueue: 0,
       futureRequirement: 0,
       callsDialedToday: 0,
+      closedWonClients: 0,
+      deadLeads: 0,
       deadClosedOut: 0,
       totalAllLeads: 0,
     });
@@ -546,6 +549,29 @@ export default function DashboardPage() {
     });
     showToast('All leads, batches, and stats wiped from Reach DB');
   }, [showToast]);
+
+  // Owner Selective Import Wipe handler (preserves active pipeline leads & syncs active batch counts)
+  const handleSelectiveImportWipeComplete = useCallback(
+    (result: SelectiveImportWipeResult) => {
+      updateLeadsState(result.updatedLeads);
+      updateBatchesState(result.updatedBatches);
+      setSelectedLead((prev) => {
+        if (!prev) return null;
+        return result.updatedLeads.find((l) => l.id === prev.id) || null;
+      });
+      showToast(result.summaryMessage);
+      void Promise.all([
+        fetchOwnerMetricCountsFromServer(),
+        syncDailyStatsToFirestore(result.updatedLeads),
+      ])
+        .then(([counts, st]) => {
+          if (counts) setServerOwnerMetrics(counts);
+          setDailyStats(st);
+        })
+        .catch(() => {});
+    },
+    [showToast, updateBatchesState, updateLeadsState]
+  );
 
   // Case A: Quick Inline Company Name Fix Without Logging a Call
   const handleUpdateCompanyName = (leadId: string, newCompanyName: string) => {
@@ -696,9 +722,13 @@ export default function DashboardPage() {
   };
 
   const handleCreateSingleLead = (newLead: LeadRecord, isOverwrite = false) => {
-    const next = isOverwrite
-      ? leads.map((l) => (l.id === newLead.id ? newLead : l))
-      : [newLead, ...leads];
+    const alreadyExistsInState = leads.some((l) => l.id === newLead.id);
+    const next =
+      isOverwrite && alreadyExistsInState
+        ? leads.map((l) => (l.id === newLead.id ? newLead : l))
+        : alreadyExistsInState
+        ? leads.map((l) => (l.id === newLead.id ? newLead : l))
+        : [newLead, ...leads];
     updateLeadsState(next);
     void syncLeadsToFirestore([newLead]);
     void syncDailyStatsToFirestore(next).then((st) => setDailyStats(st));
@@ -707,9 +737,16 @@ export default function DashboardPage() {
     });
     showToast(
       isOverwrite
-        ? `Updated ${newLead.companyName}`
+        ? `Claimed & updated ${newLead.companyName}`
         : `Added ${newLead.companyName}`
     );
+  };
+
+  const handleOpenExistingLeadInDrawer = (existingLead: LeadRecord) => {
+    if (!leads.some((l) => l.id === existingLead.id)) {
+      updateLeadsState([existingLead, ...leads]);
+    }
+    setSelectedLead(existingLead);
   };
 
   const handleCommitExcelIngestion = (
@@ -826,6 +863,14 @@ export default function DashboardPage() {
       callsDialedToday: Math.max(
         computed.callsDialedToday,
         serverOwnerMetrics.callsDialedToday
+      ),
+      closedWonClients: Math.max(
+        computed.closedWonClients,
+        serverOwnerMetrics.closedWonClients ?? 0
+      ),
+      deadLeads: Math.max(
+        computed.deadLeads,
+        serverOwnerMetrics.deadLeads ?? 0
       ),
       deadClosedOut: Math.max(
         computed.deadClosedOut,
@@ -963,6 +1008,19 @@ export default function DashboardPage() {
     }).filteredLeads.length;
   }, [leads, batches, isOwner, user, todayIstDate, selectedRepEmailFilter]);
 
+  const missedToCallCount = useMemo(() => {
+    if (!user) return 0;
+    return filterAndSortWorkspaceTableLeadsPure({
+      leads,
+      batches,
+      tab: 'MISSED_TO_CALL',
+      isOwner,
+      userEmail: user.email,
+      todayDate: todayIstDate,
+      selectedRepEmailFilter,
+    }).filteredLeads.length;
+  }, [leads, batches, isOwner, user, todayIstDate, selectedRepEmailFilter]);
+
   const displayedLeads = workspaceFilterResult.filteredLeads;
   const todayActiveBatches = workspaceFilterResult.todayActiveBatches;
   const repClaimedBatchId = workspaceFilterResult.repClaimedTodayBatch?.batchId || null;
@@ -1007,7 +1065,10 @@ export default function DashboardPage() {
               return Array.from(map.values());
             });
           }
-        } else if (statusFilter === 'TO_CALL_TODAY') {
+        } else if (
+          statusFilter === 'TO_CALL_TODAY' ||
+          statusFilter === 'MISSED_TO_CALL'
+        ) {
           const [propSnap, futSnap] = await withFirestoreNetworkRetry(
             () =>
               Promise.all([
@@ -1050,10 +1111,60 @@ export default function DashboardPage() {
               return Array.from(map.values());
             });
           }
+        } else if (statusFilter === 'DEAD_LEADS') {
+          const [deadSnap, notIntSnap, notSolarSnap] =
+            await withFirestoreNetworkRetry(
+              () =>
+                Promise.all([
+                  getDocs(
+                    query(
+                      collection(db, 'leads'),
+                      where('status', '==', 'DEAD_LEAD'),
+                      limit(50)
+                    )
+                  ),
+                  getDocs(
+                    query(
+                      collection(db, 'leads'),
+                      where('status', '==', 'NOT_INTERESTED'),
+                      limit(50)
+                    )
+                  ),
+                  getDocs(
+                    query(
+                      collection(db, 'leads'),
+                      where('status', '==', 'NOT_A_SOLAR_COMPANY'),
+                      limit(50)
+                    )
+                  ),
+                ]),
+              1500
+            );
+          if (!isMounted) return;
+          const fetched: LeadRecord[] = [];
+          for (const snap of [deadSnap, notIntSnap, notSolarSnap]) {
+            snap?.forEach((d) => {
+              const record = { id: d.id, ...(d.data() as Omit<LeadRecord, 'id'>) };
+              if (!isLegacyMockOrSyntheticLead(record)) fetched.push(record);
+            });
+          }
+          if (fetched.length > 0) {
+            setLeads((prev) => {
+              const map = new Map<string, LeadRecord>();
+              for (const l of prev) {
+                if (!isLegacyMockOrSyntheticLead(l)) map.set(l.id, l);
+              }
+              for (const fl of fetched) {
+                map.set(fl.id, fl);
+              }
+              return Array.from(map.values());
+            });
+          }
         } else if (
           statusFilter === 'PROPOSAL_SHARED' ||
           statusFilter === 'FUTURE_REQUIREMENT' ||
-          statusFilter === 'INTERESTED'
+          statusFilter === 'INTERESTED' ||
+          statusFilter === 'CLOSED_WON'
         ) {
           const q = query(
             collection(db, 'leads'),
@@ -1134,12 +1245,15 @@ export default function DashboardPage() {
   const handleSelectMetricStatusFilter = useCallback((rawStatus: string) => {
     if (
       rawStatus === 'TO_CALL_TODAY' ||
+      rawStatus === 'MISSED_TO_CALL' ||
       rawStatus === 'FRESH' ||
       rawStatus === 'ALL_LEADS' ||
       rawStatus === 'PROPOSAL_SHARED' ||
       rawStatus === 'FUTURE_REQUIREMENT' ||
       rawStatus === 'INTERESTED' ||
       rawStatus === 'CALLS_DIALED_TODAY' ||
+      rawStatus === 'CLOSED_WON' ||
+      rawStatus === 'DEAD_LEADS' ||
       rawStatus === 'DEAD_CLOSED_OUT'
     ) {
       setStatusFilter(rawStatus);
@@ -1168,12 +1282,14 @@ export default function DashboardPage() {
       {/* 2. Strict Role-Based Header Isolation (`components/layout/Header.tsx`) */}
       <Header
         leads={leads}
+        batches={batches}
         batchesCount={batches.length}
         teamTargets={teamTargets}
         dailyCallsCountOverride={isOwner ? undefined : salesMetrics.myCallsToday}
         onOpenExcelModal={() => setIsExcelModalOpen(true)}
         onOpenAddLeadModal={() => setIsAddModalOpen(true)}
         onWipeAllData={handleWipeAllData}
+        onSelectiveImportWipeComplete={handleSelectiveImportWipeComplete}
       />
 
       {/* 1. Minimal Workspace View Switcher & Global Date Range Filter Bar (`components/dashboard/WorkspaceNav.tsx`) */}
@@ -1291,18 +1407,18 @@ export default function DashboardPage() {
 
             {/* 3. Consolidated Priority & Status Filter Tabs + Batch/Rep Filters + 50-Row Paginated Lead Calling Table */}
             <section aria-label="Calling Queue Section" className="space-y-3">
-              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 sm:gap-3">
-                {/* Horizontally Scrollable Consolidated Status Filter Tabs */}
+              <div className="flex flex-col gap-2.5">
+                {/* Consolidated Status Filter Tabs (Full-Width Row — No Clipping) */}
                 <div
                   data-testid="calling-status-filter-tabs"
-                  className="flex items-center gap-2 overflow-x-auto scrollbar-none whitespace-nowrap pb-1 sm:pb-0 -mx-1 px-1"
+                  className="flex items-center gap-1.5 overflow-x-auto sm:flex-wrap sm:overflow-visible scrollbar-none whitespace-nowrap pb-1 sm:pb-0"
                 >
-                  {/* Priority Tab 0 (Far Left): 🔥 To-Call Today (Follow-Ups & Expired Cooldown Retries) */}
+                  {/* Priority Tab 0 (Far Left): 🔥 To-Call Today (Warm Follow-Ups Due Today) */}
                   <button
                     type="button"
                     data-testid="tab-to-call-today"
                     onClick={() => setStatusFilter('TO_CALL_TODAY')}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-semibold border transition-colors shrink-0 cursor-pointer ${
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors shrink-0 cursor-pointer ${
                       statusFilter === 'TO_CALL_TODAY'
                         ? 'bg-amber-500 text-slate-950 border-amber-500'
                         : 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/35 hover:bg-amber-500/20'
@@ -1321,12 +1437,36 @@ export default function DashboardPage() {
                     </span>
                   </button>
 
+                  {/* Priority Tab 0.5: ⚠️ Missed to Call (Overdue Warm Follow-Ups from Yesterday or Earlier) */}
+                  <button
+                    type="button"
+                    data-testid="tab-missed-to-call"
+                    onClick={() => setStatusFilter('MISSED_TO_CALL')}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors shrink-0 cursor-pointer ${
+                      statusFilter === 'MISSED_TO_CALL'
+                        ? 'bg-red-600 text-white border-red-600'
+                        : 'bg-red-500/10 text-red-700 dark:text-red-300 border-red-500/35 hover:bg-red-500/20'
+                    }`}
+                  >
+                    <span>⚠️ Missed to Call</span>
+                    <span
+                      data-testid="missed-to-call-count-badge"
+                      className={`px-1.5 py-0.2 rounded text-[10px] font-mono tabular-nums ${
+                        statusFilter === 'MISSED_TO_CALL'
+                          ? 'bg-white/20 text-white'
+                          : 'bg-red-500/20 text-red-800 dark:text-red-200'
+                      }`}
+                    >
+                      {missedToCallCount}
+                    </span>
+                  </button>
+
                   {/* Tab 1: Today's Batch / Fresh (Default active tab) */}
                   <button
                     type="button"
                     data-testid="tab-todays-batch-fresh"
                     onClick={() => setStatusFilter('FRESH')}
-                    className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors shrink-0 cursor-pointer ${
+                    className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors shrink-0 cursor-pointer ${
                       statusFilter === 'FRESH'
                         ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 font-semibold'
                         : 'bg-white dark:bg-[#11141B] border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-400'
@@ -1341,7 +1481,7 @@ export default function DashboardPage() {
                       type="button"
                       data-testid="tab-owner-all-leads"
                       onClick={() => setStatusFilter('ALL_LEADS')}
-                      className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors shrink-0 cursor-pointer ${
+                      className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors shrink-0 cursor-pointer ${
                         statusFilter === 'ALL_LEADS'
                           ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 font-semibold'
                           : 'bg-white dark:bg-[#11141B] border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-400'
@@ -1356,7 +1496,7 @@ export default function DashboardPage() {
                     type="button"
                     data-testid="tab-proposals-shared"
                     onClick={() => setStatusFilter('PROPOSAL_SHARED')}
-                    className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors shrink-0 cursor-pointer ${
+                    className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors shrink-0 cursor-pointer ${
                       statusFilter === 'PROPOSAL_SHARED'
                         ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 font-semibold'
                         : 'bg-white dark:bg-[#11141B] border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-400'
@@ -1370,7 +1510,7 @@ export default function DashboardPage() {
                     type="button"
                     data-testid="tab-future-requirement"
                     onClick={() => setStatusFilter('FUTURE_REQUIREMENT')}
-                    className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors shrink-0 cursor-pointer ${
+                    className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors shrink-0 cursor-pointer ${
                       statusFilter === 'FUTURE_REQUIREMENT'
                         ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 font-semibold'
                         : 'bg-white dark:bg-[#11141B] border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-400'
@@ -1384,7 +1524,7 @@ export default function DashboardPage() {
                     type="button"
                     data-testid="owner-interested-filter-btn"
                     onClick={() => setStatusFilter('INTERESTED')}
-                    className={`px-3 py-1 rounded-lg text-xs font-semibold border transition-colors shrink-0 cursor-pointer ${
+                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors shrink-0 cursor-pointer ${
                       statusFilter === 'INTERESTED'
                         ? 'bg-[#E5B842] text-slate-950 border-[#E5B842]'
                         : 'bg-[#E5B842]/10 text-amber-700 dark:text-[#E5B842] border-[#E5B842]/40'
@@ -1398,7 +1538,7 @@ export default function DashboardPage() {
                     type="button"
                     data-testid="tab-calls-dialed-today"
                     onClick={() => setStatusFilter('CALLS_DIALED_TODAY')}
-                    className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors shrink-0 cursor-pointer ${
+                    className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors shrink-0 cursor-pointer ${
                       statusFilter === 'CALLS_DIALED_TODAY'
                         ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 font-semibold'
                         : 'bg-white dark:bg-[#11141B] border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-400'
@@ -1407,22 +1547,37 @@ export default function DashboardPage() {
                     Calls Dialed Today
                   </button>
 
-                  {/* Tab 6: Dead / Closed Out */}
+                  {/* Tab 6: Closed Won (Clients) */}
                   <button
                     type="button"
-                    data-testid="tab-dead-closed-out"
-                    onClick={() => setStatusFilter('DEAD_CLOSED_OUT')}
-                    className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors shrink-0 cursor-pointer ${
-                      statusFilter === 'DEAD_CLOSED_OUT'
+                    data-testid="tab-closed-won"
+                    onClick={() => setStatusFilter('CLOSED_WON')}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors shrink-0 cursor-pointer ${
+                      statusFilter === 'CLOSED_WON'
+                        ? 'bg-emerald-600 text-white border-emerald-600'
+                        : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/20'
+                    }`}
+                  >
+                    Closed Won (Clients)
+                  </button>
+
+                  {/* Tab 7: Dead Leads */}
+                  <button
+                    type="button"
+                    data-testid="tab-dead-leads"
+                    onClick={() => setStatusFilter('DEAD_LEADS')}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors shrink-0 cursor-pointer ${
+                      statusFilter === 'DEAD_LEADS'
                         ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 font-semibold'
                         : 'bg-white dark:bg-[#11141B] border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-400'
                     }`}
                   >
-                    Dead / Closed Out
+                    Dead Leads
                   </button>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2.5 w-full lg:w-auto justify-between lg:justify-end">
+                <div className="flex flex-wrap items-center gap-2.5 w-full justify-between">
+                  <div className="flex flex-wrap items-center gap-2.5">
                   {/* Owner Compact Batch Selector for Today's Batch / Fresh or All Leads & Attempt History */}
                   {isOwner &&
                     (statusFilter === 'FRESH' || statusFilter === 'ALL_LEADS') && (
@@ -1479,8 +1634,9 @@ export default function DashboardPage() {
                   >
                     {showingCounterLabel}
                   </span>
+                  </div>
 
-                  <div className="relative w-full sm:w-60">
+                  <div className="relative w-full sm:w-64">
                     <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <input
                       type="text"
@@ -1552,7 +1708,9 @@ export default function DashboardPage() {
         isOpen={isAddModalOpen}
         onClose={() => setIsAddModalOpen(false)}
         existingLeads={leads}
+        batches={batches}
         onCreateLead={handleCreateSingleLead}
+        onOpenExistingLeadInDrawer={handleOpenExistingLeadInDrawer}
         isOwnerTier={isOwner}
         currentUser={user}
       />
