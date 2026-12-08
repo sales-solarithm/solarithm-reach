@@ -4,18 +4,21 @@ import {
   getDoc,
   getDocs,
   increment,
+  limit,
   query,
   setDoc,
   where,
   writeBatch,
 } from 'firebase/firestore';
 import {
+  clearCloudSyncError,
   hasLiveReachFirebaseConfig,
   reachDb as db,
   reportCloudSyncError,
   withFirestoreNetworkRetry,
 } from './firebaseDual';
 import {
+  AllLeadsSourceFilter,
   AuthorizedUser,
   BatchRecord,
   DuplicateConflict,
@@ -27,6 +30,7 @@ import {
   RawSheetRow,
   SanitizedRowItem,
 } from './types';
+import { getTodayIstDateString } from '@/types/batch';
 import { INITIAL_AUTHORIZED_USERS, INITIAL_BATCHES, INITIAL_LEADS } from './seedData';
 import { normalizeCompanyName, sanitizeIndianPhone } from './phoneSanitizer';
 import { sanitizeFirestorePayload } from './firestoreSanitizer';
@@ -731,6 +735,7 @@ export function checkSingleLeadDuplicatePure(
   if (!rawLowerCompany && !normCompany && !cleanPrimary && !cleanAlt) return null;
 
   for (const existing of existingLeads) {
+    if (isLegacyMockOrSyntheticLead(existing)) continue;
     const exPrimary = extractLast10Digits(existing.phoneNumber);
     const exAlt = extractLast10Digits(existing.altNumber);
 
@@ -1647,9 +1652,250 @@ export async function runPreFlightIngestionCheck(
 }
 
 /**
+ * Returns true if a lead was created manually via `+ Add Lead` (`source === 'manual'`
+ * or legacy manual creation without an `importBatchId`).
+ */
+export function isManualLeadRecordPure(
+  lead: Pick<LeadRecord, 'source'>
+): boolean {
+  return lead.source === 'manual';
+}
+
+/**
+ * Returns true if a lead is a manually added lead without a batch assignment OR an unbatched `FRESH` lead
+ * that should be surfaced in the Owner's Database Recovery view.
+ */
+export function isOrphanedOrUnbatchedManualLeadPure(
+  lead: Pick<LeadRecord, 'source' | 'importBatchId' | 'createdByEmail' | 'assignedBatchId' | 'status'>
+): boolean {
+  const isManual = isManualLeadRecordPure(lead);
+  if (isManual && !lead.assignedBatchId) return true;
+  if (
+    (lead.status === 'FRESH' || lead.status === 'REVIVED_FRESH') &&
+    !lead.assignedBatchId
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Builds a complete, schema-validated manual `LeadRecord` for `+ Add Lead`:
+ * - Stamps `source: 'manual'`, standardized ISO `createdAt`, `createdDateIST` (`YYYY-MM-DD` in `Asia/Kolkata`),
+ *   `repEmail`, `assignedRepEmail`, `assignedRepName`, `lastCalledBy` (`formatRepName`), explicit `status`,
+ *   and valid `nextFollowUpDate` / `cooldownUntil` / `recycleEligibleAt`.
+ * - If `status === 'FRESH'` and the creating rep has an active claimed batch today (`activeRepBatchId`),
+ *   routes the lead directly into that batch (`assignedBatchId: activeRepBatchId`) while preserving rep ownership.
+ */
+export function buildManualLeadRecordPure(params: {
+  companyName: string;
+  cleanedPrimaryPhone: string;
+  formattedPrimaryPhone: string;
+  cleanedAltPhone?: string | null;
+  state?: string | null;
+  city?: string | null;
+  email?: string | null;
+  initialStatus: LeadStatus;
+  notes?: string | null;
+  currentUser: {
+    email: string;
+    name: string;
+    isOwnerTier?: boolean;
+  } | null;
+  isOwnerTier?: boolean;
+  activeRepBatchId?: string | null;
+  nowIso?: string;
+  id?: string;
+}): LeadRecord {
+  const nowIso = params.nowIso || new Date().toISOString();
+  const nowDate = new Date(nowIso);
+  const createdDateIST = getTodayIstDateString(
+    Number.isNaN(nowDate.getTime()) ? new Date() : nowDate
+  );
+  const trimmedCompany = params.companyName.trim();
+  const creatorEmail = params.currentUser?.email
+    ? params.currentUser.email.toLowerCase().trim()
+    : null;
+  const rawCreatorName = params.currentUser?.name
+    ? params.currentUser.name.split(' (')[0].trim()
+    : null;
+  const shortCreatorName = rawCreatorName ? formatRepName(rawCreatorName) : null;
+  const isOwner = Boolean(params.currentUser?.isOwnerTier ?? params.isOwnerTier);
+  const creatorRole: 'OWNER' | 'SALES' | null = params.currentUser
+    ? isOwner
+      ? 'OWNER'
+      : 'SALES'
+    : null;
+
+  const { cooldownUntil, nextFollowUpDate, recycleEligibleAt } =
+    computeOperationalDatesForStatus(params.initialStatus, nowIso);
+
+  const routedBatchId =
+    params.initialStatus === 'FRESH' && params.activeRepBatchId
+      ? params.activeRepBatchId
+      : null;
+
+  const trimmedNotes = (params.notes || '').trim();
+
+  return sanitizeFirestorePayload({
+    id: params.id || `lead-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    companyName: trimmedCompany,
+    companyNameNormalized: normalizeCompanyName(trimmedCompany),
+    phoneNumber: params.cleanedPrimaryPhone,
+    formattedPhone: params.formattedPrimaryPhone,
+    altNumber: params.cleanedAltPhone || null,
+    state: params.state?.trim() || null,
+    city: params.city?.trim() || null,
+    email: params.email?.trim() || null,
+    status: params.initialStatus,
+    assignedBatchId: routedBatchId,
+    repEmail: creatorEmail,
+    assignedRepEmail: creatorEmail,
+    assignedRepName: rawCreatorName,
+    lastCalledBy: shortCreatorName,
+    source: 'manual',
+    createdByEmail: creatorEmail,
+    createdByName: rawCreatorName,
+    createdByRole: creatorRole,
+    callAttempts: params.initialStatus === 'FRESH' ? 0 : 1,
+    callCount: params.initialStatus === 'FRESH' ? 0 : 1,
+    didntReceiveCount: params.initialStatus === 'DIDNT_RECEIVE' ? 1 : 0,
+    switchOffCount: params.initialStatus === 'SWITCH_OFF' ? 1 : 0,
+    lastCalled: params.initialStatus === 'FRESH' ? null : nowIso,
+    lastCalledDate: params.initialStatus === 'FRESH' ? null : nowIso,
+    lastCalledByEmail: params.initialStatus === 'FRESH' ? null : creatorEmail,
+    lastCalledByName: params.initialStatus === 'FRESH' ? null : rawCreatorName,
+    interestedAt:
+      params.initialStatus === 'INTERESTED' || params.initialStatus === 'CLOSED_WON'
+        ? nowIso
+        : null,
+    closedWonAt: params.initialStatus === 'CLOSED_WON' ? nowIso : null,
+    ownerSubStatus:
+      params.initialStatus === 'INTERESTED'
+        ? 'PENDING_FIRST_CALL'
+        : params.initialStatus === 'CLOSED_WON'
+        ? 'WON'
+        : null,
+    cooldownUntil,
+    nextFollowUpDate,
+    recycleEligibleAt,
+    createdAt: nowIso,
+    createdDateIST,
+    updatedAt: nowIso,
+    notes: trimmedNotes || 'Manually added via Single Lead Ingestion.',
+    lastCallNotes: trimmedNotes || null,
+    callHistory:
+      params.initialStatus !== 'FRESH' && creatorEmail
+        ? [
+            {
+              id: `log-${Date.now()}`,
+              timestamp: nowIso,
+              repEmail: creatorEmail,
+              repName: shortCreatorName || 'Sales Rep',
+              previousStatus: 'FRESH',
+              newStatus: params.initialStatus,
+              note: trimmedNotes || 'Initial status set when adding lead',
+            },
+          ]
+        : undefined,
+  });
+}
+
+export interface PersistSingleLeadDeps {
+  writeDoc: (leadId: string, payload: LeadRecord) => Promise<void>;
+  verifyDocExists: (leadId: string) => Promise<boolean>;
+  reportError?: (err: unknown, context: string) => void;
+  clearError?: () => void;
+  retryDelayMs?: number;
+}
+
+/**
+ * Strict server-confirmed persistence for `+ Add Lead` (new lead OR claimed/updated lead):
+ * - Sanitizes payload and awaits `setDoc(..., { merge: true })` with 1 automatic retry after 1.5s
+ *   on transient mobile network / `unavailable` errors.
+ * - Verifies the written document via `getDoc` so modal closure ONLY occurs after Cloud DB confirmation.
+ * - Reports any unrecovered error via `reportCloudSyncError` and re-throws so the UI keeps form inputs intact.
+ */
+export async function persistSingleLeadToFirestore(
+  lead: LeadRecord,
+  deps?: PersistSingleLeadDeps
+): Promise<LeadRecord> {
+  const sanitizedLead = sanitizeFirestorePayload(lead);
+
+  if (!deps && !hasLiveReachFirebaseConfig()) {
+    return sanitizedLead;
+  }
+
+  const retryDelayMs = deps?.retryDelayMs ?? 1500;
+  const writeOp =
+    deps?.writeDoc ||
+    (async (leadId: string, payload: LeadRecord) => {
+      await setDoc(doc(db, 'leads', leadId), payload, { merge: true });
+    });
+  const verifyOp =
+    deps?.verifyDocExists ||
+    (async (leadId: string) => {
+      const snap = await getDoc(doc(db, 'leads', leadId));
+      return snap.exists();
+    });
+  const reportErr = deps?.reportError || reportCloudSyncError;
+  const clearErr = deps?.clearError || clearCloudSyncError;
+
+  try {
+    await withFirestoreNetworkRetry(
+      () => writeOp(sanitizedLead.id, sanitizedLead),
+      retryDelayMs
+    );
+    const verified = await withFirestoreNetworkRetry(
+      () => verifyOp(sanitizedLead.id),
+      retryDelayMs
+    );
+    if (!verified) {
+      throw new Error(
+        'Cloud DB verification did not confirm the saved lead document. Please retry.'
+      );
+    }
+    clearErr();
+    return sanitizedLead;
+  } catch (err) {
+    reportErr(err, 'Save Lead to Cloud DB');
+    throw err;
+  }
+}
+
+/**
+ * Lightweight targeted query fetching all manually created leads (`source == 'manual'`)
+ * directly from `reachDb/leads` so Owner's Database Recovery filter and Sales Rep queues
+ * always hydrate manual leads even if they have no `assignedBatchId`.
+ */
+export async function fetchManualLeadsFromFirestore(
+  maxRows: number = 300
+): Promise<LeadRecord[]> {
+  if (!hasLiveReachFirebaseConfig()) return [];
+  try {
+    const q = query(
+      collection(db, 'leads'),
+      where('source', '==', 'manual'),
+      limit(maxRows)
+    );
+    const snap = await withFirestoreNetworkRetry(() => getDocs(q), 1500);
+    const results: LeadRecord[] = [];
+    snap.forEach((d) => {
+      const record = { id: d.id, ...(d.data() as Omit<LeadRecord, 'id'>) };
+      if (!isLegacyMockOrSyntheticLead(record)) {
+        results.push(record);
+      }
+    });
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+/**
  * Persists created/updated leads to Firestore (`reachDb`) in batched chunks of 400,
- * sanitizing payloads via `sanitizeFirestorePayload` and awaiting real server acknowledgment.
- * Surfaces any permission-denied or network error via `reportCloudSyncError`.
+ * sanitizing payloads via `sanitizeFirestorePayload` and awaiting real server acknowledgment
+ * with automatic 1.5s retry on transient mobile network errors.
  */
 export async function syncLeadsToFirestore(leadsToSync: LeadRecord[]): Promise<void> {
   const hasConfiguredProject = hasLiveReachFirebaseConfig();
@@ -1658,12 +1904,14 @@ export async function syncLeadsToFirestore(leadsToSync: LeadRecord[]): Promise<v
   const chunks = chunkArray(leadsToSync, 400);
   for (const chunk of chunks) {
     try {
-      const batch = writeBatch(db);
-      for (const lead of chunk) {
-        const sanitizedLead = sanitizeFirestorePayload(lead);
-        batch.set(doc(db, 'leads', lead.id), sanitizedLead, { merge: true });
-      }
-      await batch.commit();
+      await withFirestoreNetworkRetry(async () => {
+        const batch = writeBatch(db);
+        for (const lead of chunk) {
+          const sanitizedLead = sanitizeFirestorePayload(lead);
+          batch.set(doc(db, 'leads', lead.id), sanitizedLead, { merge: true });
+        }
+        await batch.commit();
+      }, 1500);
     } catch (err) {
       reportCloudSyncError(err, 'syncLeadsToFirestore');
       throw err;
@@ -1983,6 +2231,7 @@ export interface WorkspaceTableFilterParams {
   selectedBatchIdFilter?: string | null;
   selectedRepEmailFilter?: string | null;
   interestedSubFilter?: InterestedSubFilter;
+  allLeadsSourceFilter?: AllLeadsSourceFilter;
   searchQuery?: string;
 }
 
@@ -2081,8 +2330,23 @@ export function filterAndSortWorkspaceTableLeadsPure(
     selectedBatchIdFilter = null,
     selectedRepEmailFilter = null,
     interestedSubFilter = 'ALL',
+    allLeadsSourceFilter = 'ALL',
     searchQuery = '',
   } = params;
+
+  const getLeadOwnerEmail = (lead: LeadRecord): string | null =>
+    lead.repEmail ||
+    lead.assignedRepEmail ||
+    lead.lastCalledByEmail ||
+    lead.createdByEmail ||
+    null;
+
+  const getLeadOwnerName = (lead: LeadRecord): string | null =>
+    lead.assignedRepName ||
+    lead.lastCalledBy ||
+    lead.lastCalledByName ||
+    lead.createdByName ||
+    null;
 
   const nowIso =
     rawNowIso ||
@@ -2134,14 +2398,14 @@ export function filterAndSortWorkspaceTableLeadsPure(
       const belongsToRep = isOwner
         ? !repFilterLower ||
           areRepEmailsEquivalentPure(
-            lead.assignedRepEmail || lead.lastCalledByEmail,
+            getLeadOwnerEmail(lead),
             repFilterLower,
-            lead.assignedRepName || lead.lastCalledByName
+            getLeadOwnerName(lead)
           )
         : areRepEmailsEquivalentPure(
-            lead.assignedRepEmail || lead.lastCalledByEmail,
+            getLeadOwnerEmail(lead),
             userEmailLower,
-            lead.assignedRepName || lead.lastCalledByName
+            getLeadOwnerName(lead)
           );
 
       if (!belongsToRep) return false;
@@ -2188,14 +2452,14 @@ export function filterAndSortWorkspaceTableLeadsPure(
       const belongsToRep = isOwner
         ? !repFilterLower ||
           areRepEmailsEquivalentPure(
-            lead.assignedRepEmail || lead.lastCalledByEmail,
+            getLeadOwnerEmail(lead),
             repFilterLower,
-            lead.assignedRepName || lead.lastCalledByName
+            getLeadOwnerName(lead)
           )
         : areRepEmailsEquivalentPure(
-            lead.assignedRepEmail || lead.lastCalledByEmail,
+            getLeadOwnerEmail(lead),
             userEmailLower,
-            lead.assignedRepName || lead.lastCalledByName
+            getLeadOwnerName(lead)
           );
 
       if (!belongsToRep) return false;
@@ -2236,10 +2500,27 @@ export function filterAndSortWorkspaceTableLeadsPure(
       }
     }
 
+    const isRecoveryFilterActive =
+      allLeadsSourceFilter === 'MANUAL_ONLY' ||
+      allLeadsSourceFilter === 'ORPHANED_MANUAL';
+
     const masterLeads = leads.filter((lead) => {
       if (!matchesSearchQueryOnLead(lead, q)) return false;
 
+      if (allLeadsSourceFilter === 'MANUAL_ONLY' && !isManualLeadRecordPure(lead)) {
+        return false;
+      }
       if (
+        allLeadsSourceFilter === 'ORPHANED_MANUAL' &&
+        !isOrphanedOrUnbatchedManualLeadPure(lead)
+      ) {
+        return false;
+      }
+
+      // When actively inspecting Manual or Orphaned Recovery views, surface all matching leads across dates
+      // so leads added over previous days are never hidden behind a default Today filter.
+      if (
+        !isRecoveryFilterActive &&
         dateFilter &&
         dateFilter.preset !== 'ALL_TIME' &&
         !doesLeadMatchWorkspaceDateFilterPure(lead, dateFilter, nowIso)
@@ -2258,9 +2539,9 @@ export function filterAndSortWorkspaceTableLeadsPure(
           ? todayBatchById.get(lead.assignedBatchId)
           : undefined;
         const matchesLeadRep = areRepEmailsEquivalentPure(
-          lead.assignedRepEmail || lead.lastCalledByEmail,
+          getLeadOwnerEmail(lead),
           repFilterLower,
-          lead.assignedRepName || lead.lastCalledByName
+          getLeadOwnerName(lead)
         );
         const matchesBatchRep = parentBatch
           ? areRepEmailsEquivalentPure(
@@ -2276,11 +2557,16 @@ export function filterAndSortWorkspaceTableLeadsPure(
     });
 
     const sortedMaster = [...masterLeads].sort((a, b) => {
+      if (isRecoveryFilterActive) {
+        return String(b.createdAt || b.updatedAt || '').localeCompare(
+          String(a.createdAt || a.updatedAt || '')
+        );
+      }
       // Show called/updated leads with attempt history or most recent activity first
       const attemptsDiff = (b.callAttempts || 0) - (a.callAttempts || 0);
       if (attemptsDiff !== 0) return attemptsDiff;
-      return String(b.lastCalledDate || b.updatedAt || '').localeCompare(
-        String(a.lastCalledDate || a.updatedAt || '')
+      return String(b.lastCalledDate || b.updatedAt || b.createdAt || '').localeCompare(
+        String(a.lastCalledDate || a.updatedAt || a.createdAt || '')
       );
     });
 
@@ -2288,7 +2574,12 @@ export function filterAndSortWorkspaceTableLeadsPure(
       filteredLeads: sortedMaster,
       todayActiveBatches,
       repClaimedTodayBatch,
-      emptyStateMessage: 'No leads match the current Master Lead Table filters.',
+      emptyStateMessage:
+        allLeadsSourceFilter === 'MANUAL_ONLY'
+          ? 'No manually added leads (+ Add Lead) match the current filters.'
+          : allLeadsSourceFilter === 'ORPHANED_MANUAL'
+          ? 'Zero orphaned or unbatched manual leads detected.'
+          : 'No leads match the current Master Lead Table filters.',
     };
   }
 
@@ -2316,16 +2607,16 @@ export function filterAndSortWorkspaceTableLeadsPure(
 
       if (!isOwner) {
         return areRepEmailsEquivalentPure(
-          lead.lastCalledByEmail || lead.assignedRepEmail,
+          lead.lastCalledByEmail || getLeadOwnerEmail(lead),
           userEmailLower,
-          lead.lastCalledByName || lead.assignedRepName
+          lead.lastCalledByName || getLeadOwnerName(lead)
         );
       }
       if (repFilterLower) {
         return areRepEmailsEquivalentPure(
-          lead.lastCalledByEmail || lead.assignedRepEmail,
+          lead.lastCalledByEmail || getLeadOwnerEmail(lead),
           repFilterLower,
-          lead.lastCalledByName || lead.assignedRepName
+          lead.lastCalledByName || getLeadOwnerName(lead)
         );
       }
       return true;
@@ -2356,16 +2647,16 @@ export function filterAndSortWorkspaceTableLeadsPure(
 
       if (!isOwner) {
         return areRepEmailsEquivalentPure(
-          lead.assignedRepEmail || lead.lastCalledByEmail,
+          getLeadOwnerEmail(lead),
           userEmailLower,
-          lead.assignedRepName || lead.lastCalledByName
+          getLeadOwnerName(lead)
         );
       }
       if (repFilterLower) {
         return areRepEmailsEquivalentPure(
-          lead.assignedRepEmail || lead.lastCalledByEmail,
+          getLeadOwnerEmail(lead),
           repFilterLower,
-          lead.assignedRepName || lead.lastCalledByName
+          getLeadOwnerName(lead)
         );
       }
       return true;
@@ -2396,16 +2687,16 @@ export function filterAndSortWorkspaceTableLeadsPure(
 
       if (!isOwner) {
         return areRepEmailsEquivalentPure(
-          lead.assignedRepEmail || lead.lastCalledByEmail,
+          getLeadOwnerEmail(lead),
           userEmailLower,
-          lead.assignedRepName || lead.lastCalledByName
+          getLeadOwnerName(lead)
         );
       }
       if (repFilterLower) {
         return areRepEmailsEquivalentPure(
-          lead.assignedRepEmail || lead.lastCalledByEmail,
+          getLeadOwnerEmail(lead),
           repFilterLower,
-          lead.assignedRepName || lead.lastCalledByName
+          getLeadOwnerName(lead)
         );
       }
       return true;
@@ -2436,16 +2727,16 @@ export function filterAndSortWorkspaceTableLeadsPure(
 
       if (!isOwner) {
         return areRepEmailsEquivalentPure(
-          lead.assignedRepEmail || lead.lastCalledByEmail,
+          getLeadOwnerEmail(lead),
           userEmailLower,
-          lead.assignedRepName || lead.lastCalledByName
+          getLeadOwnerName(lead)
         );
       }
       if (repFilterLower) {
         return areRepEmailsEquivalentPure(
-          lead.assignedRepEmail || lead.lastCalledByEmail,
+          getLeadOwnerEmail(lead),
           repFilterLower,
-          lead.assignedRepName || lead.lastCalledByName
+          getLeadOwnerName(lead)
         );
       }
       return true;
@@ -2468,8 +2759,30 @@ export function filterAndSortWorkspaceTableLeadsPure(
   // TAB 1: Today's Batch / Fresh
   if (tab === 'FRESH') {
     if (!isOwner) {
-      // Sales Rep before claiming today's morning batch: 0 leads + clean prompt
+      // Any manually added FRESH lead owned by this rep ALWAYS surfaces in their active queue,
+      // even if it has no assignedBatchId or before they claim a morning batch.
+      const ownManualFreshLeads = leads.filter(
+        (lead) =>
+          (lead.status === 'FRESH' || lead.status === 'REVIVED_FRESH') &&
+          lead.source === 'manual' &&
+          areRepEmailsEquivalentPure(
+            getLeadOwnerEmail(lead),
+            userEmailLower,
+            getLeadOwnerName(lead)
+          ) &&
+          matchesSearchQueryOnLead(lead, q)
+      );
+
       if (!repClaimedTodayBatch) {
+        if (ownManualFreshLeads.length > 0) {
+          return {
+            filteredLeads: ownManualFreshLeads,
+            todayActiveBatches,
+            repClaimedTodayBatch: null,
+            emptyStateMessage:
+              "Claim your morning batch above to load today's calling queue.",
+          };
+        }
         return {
           filteredLeads: [],
           todayActiveBatches,
@@ -2479,16 +2792,29 @@ export function filterAndSortWorkspaceTableLeadsPure(
         };
       }
 
-      const repBatchLeads = leads.filter((lead) => {
+      const seenIds = new Set<string>();
+      const repBatchLeads: LeadRecord[] = [];
+      for (const lead of leads) {
         if (lead.status !== 'FRESH' && lead.status !== 'REVIVED_FRESH') {
-          return false;
+          continue;
         }
         const matchesBatch =
           lead.assignedBatchId === repClaimedTodayBatch.batchId ||
           Boolean(repClaimedTodayBatch.leadIds?.includes(lead.id));
-        if (!matchesBatch) return false;
-        return matchesSearchQueryOnLead(lead, q);
-      });
+        const isOwnManual =
+          lead.source === 'manual' &&
+          areRepEmailsEquivalentPure(
+            getLeadOwnerEmail(lead),
+            userEmailLower,
+            getLeadOwnerName(lead)
+          );
+        if (!matchesBatch && !isOwnManual) continue;
+        if (!matchesSearchQueryOnLead(lead, q)) continue;
+        if (!seenIds.has(lead.id)) {
+          seenIds.add(lead.id);
+          repBatchLeads.push(lead);
+        }
+      }
 
       const sortedRepBatchLeads = sortBatchQueueUntouchedFirstRetriesTail(
         repBatchLeads,
@@ -2505,23 +2831,29 @@ export function filterAndSortWorkspaceTableLeadsPure(
     }
 
     // Owner View for Today's Batch / Fresh:
-    // Show ONLY leads currently assigned to today's active batches (never dump unassigned global pool)
+    // Show leads assigned to today's active batches PLUS any manually added FRESH leads (when no single batch filter is selected)
     const ownerBatchLeads = leads.filter((lead) => {
       if (lead.status !== 'FRESH' && lead.status !== 'REVIVED_FRESH') {
         return false;
       }
-      if (!lead.assignedBatchId || !todayBatchIdSet.has(lead.assignedBatchId)) {
+      const inTodayBatch = Boolean(
+        lead.assignedBatchId && todayBatchIdSet.has(lead.assignedBatchId)
+      );
+      const isUnbatchedManual = lead.source === 'manual' && !lead.assignedBatchId;
+      if (!inTodayBatch && !isUnbatchedManual) {
         return false;
       }
       if (batchFilterId && lead.assignedBatchId !== batchFilterId) {
         return false;
       }
       if (repFilterLower) {
-        const parentBatch = todayBatchById.get(lead.assignedBatchId);
+        const parentBatch = lead.assignedBatchId
+          ? todayBatchById.get(lead.assignedBatchId)
+          : undefined;
         const matchesLeadRep = areRepEmailsEquivalentPure(
-          lead.assignedRepEmail,
+          getLeadOwnerEmail(lead),
           repFilterLower,
-          lead.assignedRepName
+          getLeadOwnerName(lead)
         );
         const matchesBatchRep = parentBatch
           ? areRepEmailsEquivalentPure(
@@ -2567,9 +2899,9 @@ export function filterAndSortWorkspaceTableLeadsPure(
       if (!isOwner) {
         if (
           !areRepEmailsEquivalentPure(
-            lead.assignedRepEmail,
+            getLeadOwnerEmail(lead),
             userEmailLower,
-            lead.assignedRepName
+            getLeadOwnerName(lead)
           )
         ) {
           return false;
@@ -2577,9 +2909,9 @@ export function filterAndSortWorkspaceTableLeadsPure(
       } else if (repFilterLower) {
         if (
           !areRepEmailsEquivalentPure(
-            lead.assignedRepEmail,
+            getLeadOwnerEmail(lead),
             repFilterLower,
-            lead.assignedRepName
+            getLeadOwnerName(lead)
           )
         ) {
           return false;
@@ -2621,9 +2953,9 @@ export function filterAndSortWorkspaceTableLeadsPure(
     if (!isOwner) {
       // Visible as read-only handover status for the originating or escalating Sales Rep
       const isOriginatingRep = areRepEmailsEquivalentPure(
-        lead.assignedRepEmail,
+        getLeadOwnerEmail(lead),
         userEmailLower,
-        lead.assignedRepName
+        getLeadOwnerName(lead)
       );
       const isEscalatingRep = areRepEmailsEquivalentPure(
         lead.escalatedByEmail,
@@ -2633,9 +2965,9 @@ export function filterAndSortWorkspaceTableLeadsPure(
       if (!isOriginatingRep && !isEscalatingRep) return false;
     } else if (repFilterLower) {
       const matchesAssigned = areRepEmailsEquivalentPure(
-        lead.assignedRepEmail,
+        getLeadOwnerEmail(lead),
         repFilterLower,
-        lead.assignedRepName
+        getLeadOwnerName(lead)
       );
       const matchesEscalated = areRepEmailsEquivalentPure(
         lead.escalatedByEmail,

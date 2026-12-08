@@ -63,11 +63,19 @@ export function runMidnightResetPure(
         lead.assignedBatchId,
         (releasedByBatch.get(lead.assignedBatchId) || 0) + 1
       );
+      const isManualLead = lead.source === 'manual';
       return {
         ...lead,
         assignedBatchId: null,
-        assignedRepEmail: null,
-        assignedRepName: null,
+        repEmail: isManualLead
+          ? (lead.repEmail ?? lead.assignedRepEmail ?? lead.createdByEmail ?? null)
+          : lead.repEmail ?? null,
+        assignedRepEmail: isManualLead
+          ? (lead.assignedRepEmail ?? lead.repEmail ?? lead.createdByEmail ?? null)
+          : null,
+        assignedRepName: isManualLead
+          ? (lead.assignedRepName ?? lead.lastCalledBy ?? lead.createdByName ?? null)
+          : null,
         updatedAt: nowIso,
       };
     }
@@ -599,6 +607,7 @@ export function autoSanitizeDuplicateClaimedBatchesPure(
 
   const unassignedLeads: LeadRecord[] = [];
   const updatedLeads = leads.map((lead) => {
+    if (lead.source === 'manual') return lead;
     if (
       (lead.status === 'FRESH' || lead.status === 'REVIVED_FRESH') &&
       ((lead.assignedBatchId && batchIdsToRelease.has(lead.assignedBatchId)) ||
@@ -661,6 +670,7 @@ export function releaseBatchClaimPure(
   const constituentSet = new Set(targetBatch.leadIds || []);
   const unassignedLeads: LeadRecord[] = [];
   const updatedLeads = leads.map((lead) => {
+    if (lead.source === 'manual') return lead;
     const belongsToBatch =
       constituentSet.has(lead.id) || lead.assignedBatchId === batchId;
     if (

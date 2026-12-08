@@ -141,10 +141,13 @@ export function formatImportTimestampIstPure(isoTimestamp: string | null | undef
 }
 
 /**
- * Checks whether a lead belongs to a protected active/won pipeline stage that MUST be preserved
- * during selective import wipes.
+ * Checks whether a lead belongs to a protected active/won pipeline stage or was manually added
+ * (`source === 'manual'`) so it MUST be preserved during selective import wipes.
  */
-export function isLeadProtectedFromImportWipePure(lead: Pick<LeadRecord, 'status'>): boolean {
+export function isLeadProtectedFromImportWipePure(
+  lead: Pick<LeadRecord, 'status' | 'source'>
+): boolean {
+  if (lead.source === 'manual') return true;
   return PROTECTED_IMPORT_WIPE_STATUSES.has(lead.status);
 }
 

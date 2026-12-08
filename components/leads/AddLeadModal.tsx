@@ -17,18 +17,18 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { BatchRecord, LeadRecord, LeadStatus } from '@/lib/types';
-import { normalizeCompanyName, sanitizePhoneNumber } from '@/lib/phoneSanitizer';
+import { sanitizePhoneNumber } from '@/lib/phoneSanitizer';
 import {
   SingleLeadDuplicateMatch,
   applyClaimOrUpdateExistingLeadPure,
+  buildManualLeadRecordPure,
   checkSingleLeadDuplicateInFirestore,
   checkSingleLeadDuplicatePure,
-  computeOperationalDatesForStatus,
   evaluateDuplicateOwnershipRulePure,
   formatLeadStatusDisplayLabel,
 } from '@/lib/leadStore';
 import { sanitizeFirestorePayload } from '@/lib/firestoreSanitizer';
-import { formatRepName } from '@/lib/utils';
+import { areRepEmailsEquivalentPure } from '@/lib/dailyStatsService';
 import { getTodayIstDateString } from '@/types/batch';
 
 interface AddLeadModalProps {
@@ -44,12 +44,12 @@ interface AddLeadModalProps {
     isOwnerTier?: boolean;
     isSalesTier?: boolean;
   } | null;
-  onCreateLead: (lead: LeadRecord, isOverwrite?: boolean) => void;
+  onCreateLead: (lead: LeadRecord, isOverwrite?: boolean) => Promise<void> | void;
   onOpenExistingLeadInDrawer?: (lead: LeadRecord) => void;
 }
 
 const INITIAL_STATUS_OPTIONS: { value: LeadStatus; label: string }[] = [
-  { value: 'FRESH', label: 'FRESH (Global Pool)' },
+  { value: 'FRESH', label: 'FRESH (Active Queue)' },
   { value: 'PROPOSAL_SHARED', label: 'PROPOSAL_SHARED (+2d Follow-Up)' },
   { value: 'INTERESTED', label: 'INTERESTED (Owner Closing Queue)' },
   { value: 'FUTURE_REQUIREMENT', label: 'FUTURE_REQUIREMENT (+30d Follow-Up)' },
@@ -81,6 +81,7 @@ export function AddLeadModal({
   const [notesVal, setNotesVal] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [isCheckingDuplicate, setIsCheckingDuplicate] = useState(false);
+  const [isSavingToCloud, setIsSavingToCloud] = useState(false);
   const [firestoreBlurDuplicate, setFirestoreBlurDuplicate] =
     useState<SingleLeadDuplicateMatch | null>(null);
 
@@ -131,6 +132,26 @@ export function AddLeadModal({
       ? claimStatusSelection.status
       : '';
 
+  const todayIst = getTodayIstDateString();
+
+  // Identify creating rep's active claimed batch today (if any) so manual FRESH leads route directly into it
+  const activeRepTodayBatchId = useMemo(() => {
+    if (!currentUser?.email) return null;
+    const matched = batches.find(
+      (b) =>
+        b.date === todayIst &&
+        b.status === 'IN_PROGRESS' &&
+        b.claimedByEmail &&
+        areRepEmailsEquivalentPure(
+          b.claimedByEmail,
+          currentUser.email,
+          b.claimedByName,
+          currentUser.name
+        )
+    );
+    return matched?.batchId || null;
+  }, [batches, todayIst, currentUser]);
+
   const duplicateEvaluation = useMemo(() => {
     if (!activeDuplicateMatch) return null;
     return evaluateDuplicateOwnershipRulePure({
@@ -143,9 +164,9 @@ export function AddLeadModal({
           }
         : null,
       batches,
-      todayDate: getTodayIstDateString(),
+      todayDate: todayIst,
     });
-  }, [activeDuplicateMatch, currentUser, isOwnerTier, batches]);
+  }, [activeDuplicateMatch, currentUser, isOwnerTier, batches, todayIst]);
 
   /**
    * Live Firestore duplicate lookup against reachDb/leads triggered on 300ms debounce,
@@ -185,7 +206,7 @@ export function AddLeadModal({
 
   // Debounced (300ms) live duplicate check against reachDb/leads
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || isSavingToCloud) return;
     if (!cleanPrimary10 && !cleanAlt10 && trimmedCompany.length < 3) {
       return;
     }
@@ -195,7 +216,14 @@ export function AddLeadModal({
     }, 300);
 
     return () => clearTimeout(timer);
-  }, [isOpen, cleanPrimary10, cleanAlt10, trimmedCompany, runFirestoreDuplicateCheck]);
+  }, [
+    isOpen,
+    isSavingToCloud,
+    cleanPrimary10,
+    cleanAlt10,
+    trimmedCompany,
+    runFirestoreDuplicateCheck,
+  ]);
 
   if (!isOpen) return null;
 
@@ -216,7 +244,7 @@ export function AddLeadModal({
 
   // Case A (Same Rep / Owner): Open existing lead directly in Call Update Drawer without creating a duplicate
   const handleOpenExistingInDrawer = () => {
-    if (!activeDuplicateMatch) return;
+    if (!activeDuplicateMatch || isSavingToCloud) return;
     const targetLead = activeDuplicateMatch.lead;
     resetAndClose();
     if (onOpenExistingLeadInDrawer) {
@@ -225,8 +253,9 @@ export function AddLeadModal({
   };
 
   // Case B (DIDNT_RECEIVE / SWITCH_OFF) & Case C (Unassigned FRESH / Dead Revival):
-  // Claim & update existing reachDb document in place — never create a duplicate.
-  const handleClaimExistingLead = (openDrawerAfterClaim = false) => {
+  // Claim & update existing reachDb document in place — strictly await Cloud DB confirmation before closing.
+  const handleClaimExistingLead = async (openDrawerAfterClaim = false) => {
+    if (isSavingToCloud) return;
     setFormError(null);
     if (!activeDuplicateMatch || !duplicateEvaluation) return;
 
@@ -270,20 +299,35 @@ export function AddLeadModal({
         city: cityVal.trim() || undefined,
         email: emailVal.trim() || undefined,
         nowIso: new Date().toISOString(),
-        clearCooldown: isClaimingUnreachable || chosenStatus !== 'DIDNT_RECEIVE' && chosenStatus !== 'SWITCH_OFF',
+        clearCooldown:
+          isClaimingUnreachable ||
+          (chosenStatus !== 'DIDNT_RECEIVE' && chosenStatus !== 'SWITCH_OFF'),
       })
     );
 
-    onCreateLead(updatedLead, true);
-    resetAndClose();
+    setIsSavingToCloud(true);
+    try {
+      // Strictly wait for reachDb server confirmation before closing modal or clearing inputs
+      await onCreateLead(updatedLead, true);
+      resetAndClose();
 
-    if (openDrawerAfterClaim && onOpenExistingLeadInDrawer) {
-      onOpenExistingLeadInDrawer(updatedLead);
+      if (openDrawerAfterClaim && onOpenExistingLeadInDrawer) {
+        onOpenExistingLeadInDrawer(updatedLead);
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Cloud save failed on slow network. Your entered details are still preserved — please tap retry.';
+      setFormError(`Could not save to Cloud DB: ${msg}`);
+    } finally {
+      setIsSavingToCloud(false);
     }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingToCloud) return;
     setFormError(null);
 
     if (!trimmedCompany) {
@@ -303,89 +347,51 @@ export function AddLeadModal({
       return;
     }
 
-    // Strict duplicate check against reachDb/leads before creating any document
-    const liveMatch = activeDuplicateMatch || (await runFirestoreDuplicateCheck());
-    if (liveMatch) {
-      setFormError(
-        'Existing lead detected in Solarithm Reach. Duplicate creation is strictly blocked — review the ownership notice above.'
-      );
-      return;
-    }
+    setIsSavingToCloud(true);
+    try {
+      // Strict duplicate check against reachDb/leads before creating any document
+      const liveMatch = activeDuplicateMatch || (await runFirestoreDuplicateCheck());
+      if (liveMatch) {
+        setFormError(
+          'Existing lead detected in Solarithm Reach. Duplicate creation is strictly blocked — review the ownership notice above.'
+        );
+        return;
+      }
 
-    const nowIso = new Date().toISOString();
-    const creatorEmail = currentUser?.email
-      ? currentUser.email.toLowerCase().trim()
-      : null;
-    const rawCreatorName = currentUser?.name
-      ? currentUser.name.split(' (')[0].trim()
-      : null;
-    const shortCreatorName = rawCreatorName ? formatRepName(rawCreatorName) : null;
-    const creatorRole: 'OWNER' | 'SALES' | null = currentUser
-      ? isOwnerTier
-        ? 'OWNER'
-        : 'SALES'
-      : null;
-
-    const { cooldownUntil, nextFollowUpDate, recycleEligibleAt } =
-      computeOperationalDatesForStatus(initialStatus, nowIso);
-
-    const newLead: LeadRecord = sanitizeFirestorePayload({
-      id: `lead-${Date.now()}`,
-      companyName: trimmedCompany,
-      companyNameNormalized: normalizeCompanyName(trimmedCompany),
-      phoneNumber: sanitizedPrimary.cleaned,
-      formattedPhone: sanitizedPrimary.formatted,
-      altNumber: sanitizedAlt?.isValid ? sanitizedAlt.cleaned : null,
-      state: stateVal.trim() || null,
-      city: cityVal.trim() || null,
-      email: emailVal.trim() || null,
-      status: initialStatus,
-      assignedBatchId: null,
-      repEmail: creatorEmail,
-      assignedRepEmail: creatorEmail,
-      assignedRepName: shortCreatorName,
-      lastCalledBy: shortCreatorName,
-      source: 'manual',
-      createdByEmail: creatorEmail,
-      createdByName: shortCreatorName,
-      createdByRole: creatorRole,
-      callAttempts: initialStatus === 'FRESH' ? 0 : 1,
-      callCount: initialStatus === 'FRESH' ? 0 : 1,
-      didntReceiveCount: initialStatus === 'DIDNT_RECEIVE' ? 1 : 0,
-      switchOffCount: initialStatus === 'SWITCH_OFF' ? 1 : 0,
-      lastCalled: initialStatus === 'FRESH' ? null : nowIso,
-      lastCalledDate: initialStatus === 'FRESH' ? null : nowIso,
-      lastCalledByEmail: initialStatus === 'FRESH' ? null : creatorEmail,
-      lastCalledByName: initialStatus === 'FRESH' ? null : shortCreatorName,
-      interestedAt:
-        initialStatus === 'INTERESTED' || initialStatus === 'CLOSED_WON'
-          ? nowIso
+      const newLead = buildManualLeadRecordPure({
+        companyName: trimmedCompany,
+        cleanedPrimaryPhone: sanitizedPrimary.cleaned,
+        formattedPrimaryPhone: sanitizedPrimary.formatted,
+        cleanedAltPhone: sanitizedAlt?.isValid ? sanitizedAlt.cleaned : null,
+        state: stateVal.trim() || null,
+        city: cityVal.trim() || null,
+        email: emailVal.trim() || null,
+        initialStatus,
+        notes: notesVal,
+        currentUser: currentUser
+          ? {
+              email: currentUser.email,
+              name: currentUser.name,
+              isOwnerTier: currentUser.isOwnerTier ?? isOwnerTier,
+            }
           : null,
-      closedWonAt: initialStatus === 'CLOSED_WON' ? nowIso : null,
-      cooldownUntil,
-      nextFollowUpDate,
-      recycleEligibleAt,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-      notes: notesVal.trim() || 'Manually added via Single Lead Ingestion.',
-      callHistory:
-        initialStatus !== 'FRESH' && creatorEmail
-          ? [
-              {
-                id: `log-${Date.now()}`,
-                timestamp: nowIso,
-                repEmail: creatorEmail,
-                repName: shortCreatorName || 'Sales Rep',
-                previousStatus: 'FRESH',
-                newStatus: initialStatus,
-                note: notesVal.trim() || 'Initial status set when adding lead',
-              },
-            ]
-          : undefined,
-    });
+        isOwnerTier,
+        activeRepBatchId: activeRepTodayBatchId,
+        nowIso: new Date().toISOString(),
+      });
 
-    onCreateLead(newLead, false);
-    resetAndClose();
+      // STRICT SERVER-CONFIRMED SAVE: Do NOT close modal or reset inputs until Cloud DB resolves & verifies!
+      await onCreateLead(newLead, false);
+      resetAndClose();
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Cloud save failed due to network error. Your form data has been kept intact — please retry.';
+      setFormError(`Cloud Save Failed (Data Preserved): ${msg}`);
+    } finally {
+      setIsSavingToCloud(false);
+    }
   };
 
   const existingCollisionLead = activeDuplicateMatch?.lead || null;
@@ -445,14 +451,15 @@ export function AddLeadModal({
               Add Single Solar Lead
             </h2>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-              Real-time duplicate detection &amp; status-locked ownership protection
+              Cloud-confirmed persistence &amp; status-locked duplicate protection
             </p>
           </div>
           <button
             type="button"
+            disabled={isSavingToCloud}
             onClick={resetAndClose}
             aria-label="Close modal"
-            className="p-1.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-white transition-colors cursor-pointer shrink-0"
+            className="p-1.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-white transition-colors cursor-pointer shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
           >
             <X className="w-4 h-4" />
           </button>
@@ -473,7 +480,7 @@ export function AddLeadModal({
                 >
                   Company Name <span className="text-red-500">*</span>
                 </label>
-                {isCheckingDuplicate && (
+                {isCheckingDuplicate && !isSavingToCloud && (
                   <span className="text-[10px] font-mono text-slate-400 flex items-center gap-1">
                     <RefreshCw className="w-3 h-3 animate-spin" />
                     Checking duplicates...
@@ -487,6 +494,7 @@ export function AddLeadModal({
                   data-testid="single-company-name-input"
                   type="text"
                   required
+                  disabled={isSavingToCloud}
                   value={companyName}
                   onChange={(e) => {
                     setCompanyName(e.target.value);
@@ -495,7 +503,7 @@ export function AddLeadModal({
                   }}
                   onBlur={() => void runFirestoreDuplicateCheck()}
                   placeholder="e.g., Surya Kiran Textiles Pvt Ltd"
-                  className="w-full pl-9 pr-3 py-2 rounded bg-slate-50 dark:bg-[#0B0D12] border border-slate-200 dark:border-white/10 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#E5B842]"
+                  className="w-full pl-9 pr-3 py-2 rounded bg-slate-50 dark:bg-[#0B0D12] border border-slate-200 dark:border-white/10 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#E5B842] disabled:opacity-60"
                 />
               </div>
             </div>
@@ -531,6 +539,7 @@ export function AddLeadModal({
                   data-testid="single-phone-input"
                   type="text"
                   required
+                  disabled={isSavingToCloud}
                   value={phoneInput}
                   onChange={(e) => {
                     setPhoneInput(e.target.value);
@@ -539,7 +548,7 @@ export function AddLeadModal({
                   }}
                   onBlur={() => void runFirestoreDuplicateCheck()}
                   placeholder="e.g., +91 98250-11223 or 9825011223"
-                  className="w-full pl-9 pr-3 py-2 rounded bg-slate-50 dark:bg-[#0B0D12] border border-slate-200 dark:border-white/10 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:border-[#E5B842]"
+                  className="w-full pl-9 pr-3 py-2 rounded bg-slate-50 dark:bg-[#0B0D12] border border-slate-200 dark:border-white/10 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:border-[#E5B842] disabled:opacity-60"
                 />
               </div>
             </div>
@@ -625,9 +634,10 @@ export function AddLeadModal({
                   >
                     <button
                       type="button"
+                      disabled={isSavingToCloud}
                       data-testid="open-existing-lead-drawer-btn"
                       onClick={handleOpenExistingInDrawer}
-                      className="w-full sm:w-auto px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+                      className="w-full sm:w-auto px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs transition-colors flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                     >
                       <ExternalLink className="w-3.5 h-3.5 shrink-0" />
                       <span>Open &amp; Update in Call Update Drawer</span>
@@ -654,6 +664,7 @@ export function AddLeadModal({
                       <select
                         id="claim-new-call-status"
                         data-testid="claim-new-status-select"
+                        disabled={isSavingToCloud}
                         value={selectedClaimStatus}
                         onChange={(e) => {
                           setClaimStatusSelection({
@@ -662,7 +673,7 @@ export function AddLeadModal({
                           });
                           if (formError) setFormError(null);
                         }}
-                        className="w-full px-2.5 py-2 rounded-lg bg-white dark:bg-[#0B0D12] border border-slate-300 dark:border-white/15 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:border-[#E5B842]"
+                        className="w-full px-2.5 py-2 rounded-lg bg-white dark:bg-[#0B0D12] border border-slate-300 dark:border-white/15 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:border-[#E5B842] disabled:opacity-60"
                       >
                         <option value="">-- Choose new call status --</option>
                         {duplicateEvaluation.allowedClaimStatuses.map((st) => (
@@ -678,26 +689,39 @@ export function AddLeadModal({
                         <button
                           type="button"
                           data-testid="claim-and-open-drawer-btn"
-                          disabled={!selectedClaimStatus}
-                          onClick={() => handleClaimExistingLead(true)}
+                          disabled={!selectedClaimStatus || isSavingToCloud}
+                          onClick={() => void handleClaimExistingLead(true)}
                           className="px-3 py-2 rounded-lg border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-800 dark:text-amber-300 font-semibold text-xs transition-colors flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                         >
-                          <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                          <span>Claim &amp; Open Drawer</span>
+                          {isSavingToCloud ? (
+                            <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                          ) : (
+                            <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                          )}
+                          <span>
+                            {isSavingToCloud ? 'Saving to Cloud...' : 'Claim & Open Drawer'}
+                          </span>
                         </button>
                       )}
                       <button
                         type="button"
                         data-testid="claim-and-update-existing-lead-btn"
-                        disabled={!selectedClaimStatus}
-                        onClick={() => handleClaimExistingLead(false)}
-                        className="px-3.5 py-2 rounded-lg bg-[#7C6328] hover:bg-[#8F722E] text-white font-semibold text-xs transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                        disabled={!selectedClaimStatus || isSavingToCloud}
+                        onClick={() => void handleClaimExistingLead(false)}
+                        className="px-3.5 py-2 rounded-lg bg-[#7C6328] hover:bg-[#8F722E] text-white font-semibold text-xs transition-colors flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                       >
-                        {duplicateEvaluation.kind === 'CASE_C_DEAD_REQUIRES_ACTIVE_STATUS'
-                          ? 'Revive & Claim Lead'
-                          : duplicateEvaluation.kind === 'CASE_C_FRESH_CLAIMABLE_UNASSIGNED'
-                          ? 'Claim Lead Into My Queue'
-                          : 'Claim Lead & Save Status'}
+                        {isSavingToCloud && (
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                        )}
+                        <span>
+                          {isSavingToCloud
+                            ? 'Saving to Cloud...'
+                            : duplicateEvaluation.kind === 'CASE_C_DEAD_REQUIRES_ACTIVE_STATUS'
+                            ? 'Revive & Claim Lead'
+                            : duplicateEvaluation.kind === 'CASE_C_FRESH_CLAIMABLE_UNASSIGNED'
+                            ? 'Claim Lead Into My Queue'
+                            : 'Claim Lead & Save Status'}
+                        </span>
                       </button>
                     </div>
                   </div>
@@ -718,6 +742,7 @@ export function AddLeadModal({
                   id="single-alt-phone"
                   data-testid="single-alt-phone-input"
                   type="text"
+                  disabled={isSavingToCloud}
                   value={altPhoneInput}
                   onChange={(e) => {
                     setAltPhoneInput(e.target.value);
@@ -725,7 +750,7 @@ export function AddLeadModal({
                   }}
                   onBlur={() => void runFirestoreDuplicateCheck()}
                   placeholder="09429360746"
-                  className="w-full px-3 py-2 rounded bg-slate-50 dark:bg-[#0B0D12] border border-slate-200 dark:border-white/10 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:border-[#E5B842]"
+                  className="w-full px-3 py-2 rounded bg-slate-50 dark:bg-[#0B0D12] border border-slate-200 dark:border-white/10 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:border-[#E5B842] disabled:opacity-60"
                 />
               </div>
 
@@ -740,7 +765,7 @@ export function AddLeadModal({
                   id="single-initial-status"
                   data-testid="single-initial-status-select"
                   value={initialStatus}
-                  disabled={Boolean(activeDuplicateMatch)}
+                  disabled={Boolean(activeDuplicateMatch) || isSavingToCloud}
                   onChange={(e) => setInitialStatus(e.target.value as LeadStatus)}
                   className="w-full px-2.5 py-2 rounded bg-slate-50 dark:bg-[#0B0D12] border border-slate-200 dark:border-white/10 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:border-[#E5B842] disabled:opacity-50"
                 >
@@ -764,10 +789,11 @@ export function AddLeadModal({
                   <input
                     id="single-state"
                     type="text"
+                    disabled={isSavingToCloud}
                     value={stateVal}
                     onChange={(e) => setStateVal(e.target.value)}
                     placeholder="Gujarat"
-                    className="w-full pl-8 pr-3 py-2 rounded bg-slate-50 dark:bg-[#0B0D12] border border-slate-200 dark:border-white/10 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#E5B842]"
+                    className="w-full pl-8 pr-3 py-2 rounded bg-slate-50 dark:bg-[#0B0D12] border border-slate-200 dark:border-white/10 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#E5B842] disabled:opacity-60"
                   />
                 </div>
               </div>
@@ -782,10 +808,11 @@ export function AddLeadModal({
                 <input
                   id="single-city"
                   type="text"
+                  disabled={isSavingToCloud}
                   value={cityVal}
                   onChange={(e) => setCityVal(e.target.value)}
                   placeholder="Ahmedabad"
-                  className="w-full px-3 py-2 rounded bg-slate-50 dark:bg-[#0B0D12] border border-slate-200 dark:border-white/10 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#E5B842]"
+                  className="w-full px-3 py-2 rounded bg-slate-50 dark:bg-[#0B0D12] border border-slate-200 dark:border-white/10 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#E5B842] disabled:opacity-60"
                 />
               </div>
 
@@ -801,10 +828,11 @@ export function AddLeadModal({
                   <input
                     id="single-email"
                     type="email"
+                    disabled={isSavingToCloud}
                     value={emailVal}
                     onChange={(e) => setEmailVal(e.target.value)}
                     placeholder="director@company.in"
-                    className="w-full pl-8 pr-3 py-2 rounded bg-slate-50 dark:bg-[#0B0D12] border border-slate-200 dark:border-white/10 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#E5B842]"
+                    className="w-full pl-8 pr-3 py-2 rounded bg-slate-50 dark:bg-[#0B0D12] border border-slate-200 dark:border-white/10 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#E5B842] disabled:opacity-60"
                   />
                 </div>
               </div>
@@ -820,10 +848,11 @@ export function AddLeadModal({
                   id="single-call-notes"
                   data-testid="single-call-notes-input"
                   type="text"
+                  disabled={isSavingToCloud}
                   value={notesVal}
                   onChange={(e) => setNotesVal(e.target.value)}
                   placeholder="e.g., Requested 150 kW rooftop quote, follow up Thursday"
-                  className="w-full px-3 py-2 rounded bg-slate-50 dark:bg-[#0B0D12] border border-slate-200 dark:border-white/10 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#E5B842]"
+                  className="w-full px-3 py-2 rounded bg-slate-50 dark:bg-[#0B0D12] border border-slate-200 dark:border-white/10 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#E5B842] disabled:opacity-60"
                 />
               </div>
             </div>
@@ -832,35 +861,48 @@ export function AddLeadModal({
               <div
                 role="alert"
                 data-testid="add-lead-form-error"
-                className="p-3 rounded bg-red-500/10 border border-red-500/30 text-red-600 dark:text-red-400 text-xs"
+                className="p-3 rounded bg-red-500/10 border border-red-500/30 text-red-600 dark:text-red-400 text-xs leading-relaxed"
               >
                 {formError}
               </div>
             )}
           </div>
 
-          {/* Sticky Footer Buttons: Submit/Claim strictly disabled when hard-blocked or duplicate exists */}
+          {/* Sticky Footer Buttons: Locked into "Saving to Cloud..." until server confirms write */}
           <div className="sticky bottom-0 bg-white dark:bg-[#12151C] flex items-center justify-end gap-2 pt-3 pb-1 border-t border-slate-200 dark:border-white/10 shrink-0">
             <button
               type="button"
+              disabled={isSavingToCloud}
               onClick={resetAndClose}
-              className="px-3.5 py-2 sm:py-1.5 rounded-lg border border-slate-200 dark:border-white/10 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/5 transition-colors cursor-pointer"
+              className="px-3.5 py-2 sm:py-1.5 rounded-lg border border-slate-200 dark:border-white/10 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/5 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
             >
               Cancel
             </button>
             {(!activeDuplicateMatch || isHardBlocked) && (
               <button
                 type="submit"
-                disabled={Boolean(activeDuplicateMatch) || isCheckingDuplicate}
+                disabled={
+                  Boolean(activeDuplicateMatch) ||
+                  isCheckingDuplicate ||
+                  isSavingToCloud
+                }
                 data-testid="save-single-lead-btn"
-                className="px-4 py-2 sm:py-1.5 rounded-lg bg-[#7C6328] hover:bg-[#8F722E] text-white text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                className="px-4 py-2 sm:py-1.5 rounded-lg bg-[#7C6328] hover:bg-[#8F722E] text-white text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                {sanitizedPrimary.isValid && !activeDuplicateMatch ? (
+                {isSavingToCloud ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#E5B842]" />
+                ) : sanitizedPrimary.isValid && !activeDuplicateMatch ? (
                   <CheckCircle2 className="w-3.5 h-3.5 text-[#E5B842]" />
                 ) : (
                   <Plus className="w-3.5 h-3.5" />
                 )}
-                <span>{isHardBlocked ? 'Claim Blocked' : 'Save Lead'}</span>
+                <span>
+                  {isSavingToCloud
+                    ? 'Saving to Cloud...'
+                    : isHardBlocked
+                    ? 'Claim Blocked'
+                    : 'Save Lead'}
+                </span>
               </button>
             )}
           </div>

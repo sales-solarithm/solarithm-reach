@@ -67,6 +67,7 @@ export interface LeadRecord {
   cooldownUntil: string | null; // ISO timestamp: lastCalledDate + 48 hours when status is DIDNT_RECEIVE
   nextFollowUpDate: string | null; // ISO timestamp
   createdAt: string; // ISO timestamp
+  createdDateIST?: string | null; // YYYY-MM-DD in Asia/Kolkata
   updatedAt: string; // ISO timestamp
   notes?: string;
   callHistory?: CallLogEntry[];
@@ -151,6 +152,8 @@ export type InterestedSubFilter =
   | 'NEW_HANDOVER'
   | 'OWNER_RETRY'
   | 'QUOTE_NEGOTIATION';
+
+export type AllLeadsSourceFilter = 'ALL' | 'MANUAL_ONLY' | 'ORPHANED_MANUAL';
 
 import { DailyBatchDocument, BatchStatus, NightlySweepSummary } from '@/types/batch';
 

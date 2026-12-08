@@ -21,6 +21,7 @@ import {
   isLegacyMockBatch,
   isLegacyMockOrSyntheticLead,
 } from './leadStore';
+import { areRepEmailsEquivalentPure } from './dailyStatsService';
 import { LeadRecord } from './types';
 import {
   DailyBatchDocument,
@@ -340,6 +341,7 @@ export function autoSweepStaleBatchesAndReleaseLeadsPure(
         lead.callAttempts ||
           (lead.didntReceiveCount || 0) + (lead.switchOffCount || 0)
       );
+      const isManualLead = lead.source === 'manual';
       const revived: LeadRecord = {
         ...lead,
         status: 'FRESH',
@@ -352,8 +354,9 @@ export function autoSweepStaleBatchesAndReleaseLeadsPure(
         lastCalledByName: lead.lastCalledByName || lead.lastCalledBy || null,
         cooldownUntil: null,
         assignedBatchId: null,
-        assignedRepEmail: null,
-        assignedRepName: null,
+        repEmail: isManualLead ? (lead.repEmail ?? lead.assignedRepEmail ?? lead.createdByEmail ?? null) : lead.repEmail ?? null,
+        assignedRepEmail: isManualLead ? (lead.assignedRepEmail ?? lead.repEmail ?? lead.createdByEmail ?? null) : null,
+        assignedRepName: isManualLead ? (lead.assignedRepName ?? lead.lastCalledBy ?? lead.createdByName ?? null) : null,
         updatedAt: nowIso,
       };
       releasedLeads.push(revived);
@@ -369,6 +372,7 @@ export function autoSweepStaleBatchesAndReleaseLeadsPure(
     ) {
       const recycleTime = new Date(lead.recycleEligibleAt!).getTime();
       if (!Number.isNaN(recycleTime) && recycleTime <= nowDate.getTime()) {
+        const isManualLead = lead.source === 'manual';
         const recycled: LeadRecord = {
           ...lead,
           status: 'FRESH',
@@ -376,8 +380,9 @@ export function autoSweepStaleBatchesAndReleaseLeadsPure(
           cooldownUntil: null,
           nextFollowUpDate: null,
           assignedBatchId: null,
-          assignedRepEmail: null,
-          assignedRepName: null,
+          repEmail: isManualLead ? (lead.repEmail ?? lead.assignedRepEmail ?? lead.createdByEmail ?? null) : lead.repEmail ?? null,
+          assignedRepEmail: isManualLead ? (lead.assignedRepEmail ?? lead.repEmail ?? lead.createdByEmail ?? null) : null,
+          assignedRepName: isManualLead ? (lead.assignedRepName ?? lead.lastCalledBy ?? lead.createdByName ?? null) : null,
           updatedAt: nowIso,
         };
         releasedLeads.push(recycled);
@@ -398,11 +403,14 @@ export function autoSweepStaleBatchesAndReleaseLeadsPure(
           (releasedCountByBatch.get(lead.assignedBatchId) || 0) + 1
         );
       }
+      const isManualLead = lead.source === 'manual';
       const released: LeadRecord = {
         ...lead,
         assignedBatchId: null,
-        assignedRepEmail: null,
-        assignedRepName: null,
+        // Never strip ownership (`repEmail` / `assignedRepEmail`) from manually added leads!
+        repEmail: isManualLead ? (lead.repEmail ?? lead.assignedRepEmail ?? lead.createdByEmail ?? null) : lead.repEmail ?? null,
+        assignedRepEmail: isManualLead ? (lead.assignedRepEmail ?? lead.repEmail ?? lead.createdByEmail ?? null) : null,
+        assignedRepName: isManualLead ? (lead.assignedRepName ?? lead.lastCalledBy ?? lead.createdByName ?? null) : null,
         updatedAt: nowIso,
       };
       releasedLeads.push(released);
@@ -507,9 +515,16 @@ export function partitionFreshLeadsEquallyForActiveRepsPure(
   const hadExtraOrClosedTodayBatches =
     forceFullResetForToday || extraOrClosedTodayBatchIds.size > 0;
 
+  // Helper: manually added FRESH lead owned by a specific user (`source === 'manual'`)
+  const isProtectedManualFreshLead = (lead: LeadRecord): boolean =>
+    lead.source === 'manual' &&
+    (lead.status === 'FRESH' || lead.status === 'REVIVED_FRESH') &&
+    Boolean(lead.repEmail || lead.assignedRepEmail || lead.createdByEmail);
+
   // Release any FRESH leads that were pointing to deleted/extra/closed batches (or if full reset / re-sync triggered)
+  // STRICT PROTECTION: Never wipe `repEmail` / `assignedRepEmail` / `assignedRepName` on `source === 'manual'` leads.
   const additionalReleasedLeads: LeadRecord[] = [];
-  const workingLeads = sweep.sweptLeads.map((lead) => {
+  const workingLeadsRaw = sweep.sweptLeads.map((lead) => {
     const isFreshLike = lead.status === 'FRESH' || lead.status === 'REVIVED_FRESH';
     if (!isFreshLike) return lead;
 
@@ -517,11 +532,19 @@ export function partitionFreshLeadsEquallyForActiveRepsPure(
       hadExtraOrClosedTodayBatches ||
       (lead.assignedBatchId && deletedBatchIdsSet.has(lead.assignedBatchId))
     ) {
+      const isManualLead = lead.source === 'manual';
       const released: LeadRecord = {
         ...lead,
         assignedBatchId: null,
-        assignedRepEmail: null,
-        assignedRepName: null,
+        repEmail: isManualLead
+          ? (lead.repEmail ?? lead.assignedRepEmail ?? lead.createdByEmail ?? null)
+          : lead.repEmail ?? null,
+        assignedRepEmail: isManualLead
+          ? (lead.assignedRepEmail ?? lead.repEmail ?? lead.createdByEmail ?? null)
+          : null,
+        assignedRepName: isManualLead
+          ? (lead.assignedRepName ?? lead.lastCalledBy ?? lead.createdByName ?? null)
+          : null,
         updatedAt: nowIso,
       };
       if (lead.assignedBatchId !== null) {
@@ -571,10 +594,42 @@ export function partitionFreshLeadsEquallyForActiveRepsPure(
     inProgressTodayBatches.map((b) => b.batchId)
   );
 
-  // Check if there are any newly unassigned eligible FRESH leads
+  // Route any rep-owned manual FRESH leads directly into their creating rep's active today batch
+  // (if the rep has claimed one), while strictly preserving rep ownership and NEVER throwing them into other reps' batches.
+  let manualRoutedChanged = false;
+  const workingLeads = workingLeadsRaw.map((lead) => {
+    if (!isProtectedManualFreshLead(lead)) return lead;
+    const ownerEmail =
+      lead.repEmail || lead.assignedRepEmail || lead.createdByEmail || null;
+    const ownerName =
+      lead.assignedRepName || lead.lastCalledBy || lead.createdByName || null;
+    const matchingRepBatch = inProgressTodayBatches.find((b) =>
+      areRepEmailsEquivalentPure(
+        b.claimedByEmail,
+        ownerEmail,
+        b.claimedByName,
+        ownerName
+      )
+    );
+    if (matchingRepBatch && lead.assignedBatchId !== matchingRepBatch.batchId) {
+      manualRoutedChanged = true;
+      return {
+        ...lead,
+        assignedBatchId: matchingRepBatch.batchId,
+        repEmail: ownerEmail,
+        assignedRepEmail: ownerEmail,
+        assignedRepName: ownerName,
+        updatedAt: nowIso,
+      };
+    }
+    return lead;
+  });
+
+  // Check if there are any newly unassigned eligible cold-pool FRESH leads (excluding protected rep-owned manual leads)
   const unassignedEligibleLeads = workingLeads.filter(
     (l) =>
       (l.status === 'FRESH' || l.status === 'REVIVED_FRESH') &&
+      !isProtectedManualFreshLead(l) &&
       !isLeadOnCooldown(l, nowDate) &&
       (!l.assignedBatchId ||
         (!inProgressTodayBatchIds.has(l.assignedBatchId) &&
@@ -599,7 +654,8 @@ export function partitionFreshLeadsEquallyForActiveRepsPure(
       deletedBatchIds,
       releasedLeads: allReleasedLeads,
       updatedLeads: workingLeads,
-      changed: sweep.hadStaleData || deletedBatchIds.length > 0,
+      changed:
+        sweep.hadStaleData || deletedBatchIds.length > 0 || manualRoutedChanged,
       totalEligibleFreshLeads: 0,
       activeRepCount: safeRepCount,
       batchSizePerRep:
@@ -607,11 +663,12 @@ export function partitionFreshLeadsEquallyForActiveRepsPure(
     };
   }
 
-  // Gather all leads eligible to be partitioned into AVAILABLE batches today:
-  // Either completely unassigned (`!assignedBatchId`) OR currently sitting in one of today's unclaimed `AVAILABLE` batches
+  // Gather all cold-pool leads eligible to be partitioned into AVAILABLE batches today
+  // (Protected rep-owned manual leads stay strictly with their creating rep and are NEVER pooled across other reps)
   const poolToPartition: LeadRecord[] = [];
   for (const lead of workingLeads) {
     if (lead.status !== 'FRESH' && lead.status !== 'REVIVED_FRESH') continue;
+    if (isProtectedManualFreshLead(lead)) continue;
     if (isLeadOnCooldown(lead, nowDate)) continue;
     if (
       !lead.assignedBatchId ||
@@ -1038,6 +1095,7 @@ export async function autoSweepStaleBatchesAndGenerateTodayBatchesFirestore(
       const chunk = leadsToWrite.slice(i, i + 400);
       const wb = writeBatch(db);
       for (const lead of chunk) {
+        const isManualLead = lead.source === 'manual';
         wb.update(doc(db, 'leads', lead.id), {
           status: lead.status,
           callAttempts: lead.callAttempts ?? 0,
@@ -1046,8 +1104,19 @@ export async function autoSweepStaleBatchesAndGenerateTodayBatchesFirestore(
           cooldownUntil: lead.cooldownUntil ?? null,
           recycleEligibleAt: lead.recycleEligibleAt ?? null,
           assignedBatchId: lead.assignedBatchId ?? null,
-          assignedRepEmail: lead.assignedRepEmail ?? null,
-          assignedRepName: lead.assignedRepName ?? null,
+          ...(isManualLead
+            ? {
+                repEmail:
+                  lead.repEmail ?? lead.assignedRepEmail ?? lead.createdByEmail ?? null,
+                assignedRepEmail:
+                  lead.assignedRepEmail ?? lead.repEmail ?? lead.createdByEmail ?? null,
+                assignedRepName:
+                  lead.assignedRepName ?? lead.lastCalledBy ?? lead.createdByName ?? null,
+              }
+            : {
+                assignedRepEmail: lead.assignedRepEmail ?? null,
+                assignedRepName: lead.assignedRepName ?? null,
+              }),
           updatedAt: lead.updatedAt || nowIso,
         });
       }

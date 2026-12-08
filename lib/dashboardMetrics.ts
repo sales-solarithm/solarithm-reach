@@ -48,19 +48,28 @@ export function doesLeadMatchWorkspaceDateFilterPure(
   const candidateYmds = new Set<string>();
   const addYmd = (raw?: string | null) => {
     if (!raw) return;
-    const ymd = String(raw).trim().slice(0, 10);
+    const str = String(raw).trim();
+    const ymd = str.slice(0, 10);
     if (/^\d{4}-\d{2}-\d{2}$/.test(ymd)) {
       candidateYmds.add(ymd);
+    }
+    if (str.length > 10) {
+      const parsed = new Date(str);
+      if (!Number.isNaN(parsed.getTime())) {
+        candidateYmds.add(getTodayIstDateString(parsed));
+      }
     }
   };
 
   addYmd(lead.lastCalledDate);
+  addYmd(lead.lastCalled);
   addYmd(lead.interestedAt);
   addYmd(lead.closedWonAt);
+  addYmd(lead.createdDateIST);
   if (!lead.lastCalledDate || lead.updatedAt !== lead.createdAt) {
     addYmd(lead.updatedAt);
   }
-  if (candidateYmds.size === 0) {
+  if (candidateYmds.size === 0 || lead.source === 'manual') {
     addYmd(lead.updatedAt);
     addYmd(lead.createdAt);
   }
@@ -216,6 +225,20 @@ export function computeSalesRepMetricStripPure(
       areRepEmailsEquivalentPure(b.claimedByEmail, normalizedEmail, b.claimedByName)
   );
 
+  const unbatchedManualFreshCount = leads.filter(
+    (l) =>
+      (l.status === 'FRESH' || l.status === 'REVIVED_FRESH') &&
+      l.source === 'manual' &&
+      (!claimedBatch ||
+        (l.assignedBatchId !== claimedBatch.batchId &&
+          !(claimedBatch.leadIds || []).includes(l.id))) &&
+      areRepEmailsEquivalentPure(
+        l.repEmail || l.assignedRepEmail || l.createdByEmail,
+        normalizedEmail,
+        l.assignedRepName || l.lastCalledBy || l.createdByName
+      )
+  ).length;
+
   let batchLeadsRemaining = 0;
   if (claimedBatch) {
     const totalBatchSize =
@@ -235,15 +258,20 @@ export function computeSalesRepMetricStripPure(
 
     // If all leads for this batch are loaded in memory, prefer liveFreshInBatch; if only 50 rows are paged from Firestore, use counterRemaining
     if (leads.length >= totalBatchSize && totalBatchSize > 0) {
-      batchLeadsRemaining = liveFreshInBatch;
+      batchLeadsRemaining = liveFreshInBatch + unbatchedManualFreshCount;
     } else {
-      batchLeadsRemaining = Math.max(liveFreshInBatch, counterRemaining);
+      batchLeadsRemaining =
+        Math.max(liveFreshInBatch, counterRemaining) + unbatchedManualFreshCount;
     }
   } else {
     batchLeadsRemaining = leads.filter(
       (l) =>
-        l.status === 'FRESH' &&
-        areRepEmailsEquivalentPure(l.assignedRepEmail, normalizedEmail, l.assignedRepName)
+        (l.status === 'FRESH' || l.status === 'REVIVED_FRESH') &&
+        areRepEmailsEquivalentPure(
+          l.repEmail || l.assignedRepEmail || l.createdByEmail,
+          normalizedEmail,
+          l.assignedRepName || l.lastCalledBy || l.createdByName
+        )
     ).length;
   }
 
@@ -259,9 +287,9 @@ export function computeSalesRepMetricStripPure(
           l.status !== 'REVIVED_FRESH' &&
           Boolean(l.lastCalledDate) &&
           areRepEmailsEquivalentPure(
-            l.lastCalledByEmail || l.assignedRepEmail,
+            l.lastCalledByEmail || l.repEmail || l.assignedRepEmail,
             normalizedEmail,
-            l.lastCalledByName || l.assignedRepName
+            l.lastCalledByName || l.lastCalledBy || l.assignedRepName
           ) &&
           doesLeadMatchWorkspaceDateFilterPure(l, dateFilter, nowIso)
       ).length
@@ -270,24 +298,36 @@ export function computeSalesRepMetricStripPure(
   const proposalsPendingFollowUp = leads.filter(
     (l) =>
       l.status === 'PROPOSAL_SHARED' &&
-      (!l.assignedRepEmail ||
-        areRepEmailsEquivalentPure(l.assignedRepEmail, normalizedEmail, l.assignedRepName)) &&
+      (!(l.repEmail || l.assignedRepEmail || l.createdByEmail) ||
+        areRepEmailsEquivalentPure(
+          l.repEmail || l.assignedRepEmail || l.createdByEmail,
+          normalizedEmail,
+          l.assignedRepName || l.lastCalledBy || l.createdByName
+        )) &&
       doesLeadMatchWorkspaceDateFilterPure(l, dateFilter, nowIso)
   ).length;
 
   const futureRequirementsDue = leads.filter(
     (l) =>
       l.status === 'FUTURE_REQUIREMENT' &&
-      (!l.assignedRepEmail ||
-        areRepEmailsEquivalentPure(l.assignedRepEmail, normalizedEmail, l.assignedRepName)) &&
+      (!(l.repEmail || l.assignedRepEmail || l.createdByEmail) ||
+        areRepEmailsEquivalentPure(
+          l.repEmail || l.assignedRepEmail || l.createdByEmail,
+          normalizedEmail,
+          l.assignedRepName || l.lastCalledBy || l.createdByName
+        )) &&
       doesLeadMatchWorkspaceDateFilterPure(l, dateFilter, nowIso)
   ).length;
 
   const interestedCount = leads.filter(
     (l) =>
       l.status === 'INTERESTED' &&
-      (!l.assignedRepEmail ||
-        areRepEmailsEquivalentPure(l.assignedRepEmail, normalizedEmail, l.assignedRepName) ||
+      (!(l.repEmail || l.assignedRepEmail || l.createdByEmail) ||
+        areRepEmailsEquivalentPure(
+          l.repEmail || l.assignedRepEmail || l.createdByEmail,
+          normalizedEmail,
+          l.assignedRepName || l.lastCalledBy || l.createdByName
+        ) ||
         areRepEmailsEquivalentPure(l.escalatedByEmail, normalizedEmail, l.escalatedByName) ||
         areRepEmailsEquivalentPure(l.lastCalledByEmail, normalizedEmail, l.lastCalledByName)) &&
       doesLeadMatchWorkspaceDateFilterPure(l, dateFilter, nowIso)

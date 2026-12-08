@@ -36,6 +36,7 @@ import { MetricCards } from '@/components/dashboard/MetricCards';
 import { WorkspaceNav } from '@/components/dashboard/WorkspaceNav';
 import { formatRepName } from '@/lib/utils';
 import {
+  AllLeadsSourceFilter,
   BatchRecord,
   InterestedSubFilter,
   LeadRecord,
@@ -48,9 +49,13 @@ import {
   commitCallOutcomeAtomicToFirestore,
   fetchAllBatchesFromServerFirestore,
   fetchAllLeadsFromServerFirestore,
+  fetchManualLeadsFromFirestore,
   filterAndSortWorkspaceTableLeadsPure,
   isLegacyMockBatch,
   isLegacyMockOrSyntheticLead,
+  isManualLeadRecordPure,
+  isOrphanedOrUnbatchedManualLeadPure,
+  persistSingleLeadToFirestore,
   purgeLegacySeededMockLeadsFromFirestore,
   syncLeadsToFirestore,
 } from '@/lib/leadStore';
@@ -153,6 +158,8 @@ export default function DashboardPage() {
   );
   const [selectedRepEmailFilter, setSelectedRepEmailFilter] =
     useState<string>('ALL');
+  const [allLeadsSourceFilter, setAllLeadsSourceFilter] =
+    useState<AllLeadsSourceFilter>('ALL');
   const [selectedLead, setSelectedLead] = useState<LeadRecord | null>(null);
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [isExcelModalOpen, setIsExcelModalOpen] = useState(false);
@@ -721,24 +728,36 @@ export default function DashboardPage() {
     showToast(`Saved disposition (${newStatus})`);
   };
 
-  const handleCreateSingleLead = (newLead: LeadRecord, isOverwrite = false) => {
-    const alreadyExistsInState = leads.some((l) => l.id === newLead.id);
-    const next =
-      isOverwrite && alreadyExistsInState
-        ? leads.map((l) => (l.id === newLead.id ? newLead : l))
-        : alreadyExistsInState
-        ? leads.map((l) => (l.id === newLead.id ? newLead : l))
-        : [newLead, ...leads];
+  const handleCreateSingleLead = async (
+    newLead: LeadRecord,
+    isOverwrite = false
+  ): Promise<void> => {
+    // STRICT SERVER-CONFIRMED SAVE: Await reachDb write + server read verification BEFORE updating UI or closing modal
+    let confirmedLead: LeadRecord;
+    try {
+      confirmedLead = await persistSingleLeadToFirestore(newLead);
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Failed to persist lead to Solarithm Reach Cloud DB.';
+      showErrorToast(`Cloud Save Failed: ${msg}`);
+      throw err;
+    }
+
+    const alreadyExistsInState = leads.some((l) => l.id === confirmedLead.id);
+    const next = alreadyExistsInState
+      ? leads.map((l) => (l.id === confirmedLead.id ? confirmedLead : l))
+      : [confirmedLead, ...leads];
     updateLeadsState(next);
-    void syncLeadsToFirestore([newLead]);
     void syncDailyStatsToFirestore(next).then((st) => setDailyStats(st));
     void fetchOwnerMetricCountsFromServer().then((counts) => {
       if (counts) setServerOwnerMetrics(counts);
     });
     showToast(
       isOverwrite
-        ? `Claimed & updated ${newLead.companyName}`
-        : `Added ${newLead.companyName}`
+        ? `Claimed & saved to Cloud: ${confirmedLead.companyName}`
+        : `Saved to Cloud: ${confirmedLead.companyName}`
     );
   };
 
@@ -978,6 +997,7 @@ export default function DashboardPage() {
       selectedBatchIdFilter: activeBatchIdFilter,
       selectedRepEmailFilter,
       interestedSubFilter,
+      allLeadsSourceFilter,
       searchQuery,
       dateFilter: analyticsDateFilter,
     });
@@ -991,9 +1011,20 @@ export default function DashboardPage() {
     activeBatchIdFilter,
     selectedRepEmailFilter,
     interestedSubFilter,
+    allLeadsSourceFilter,
     searchQuery,
     analyticsDateFilter,
   ]);
+
+  const manualLeadsRecoveryCounts = useMemo(() => {
+    let manualCount = 0;
+    let orphanedCount = 0;
+    for (const l of leads) {
+      if (isManualLeadRecordPure(l)) manualCount++;
+      if (isOrphanedOrUnbatchedManualLeadPure(l)) orphanedCount++;
+    }
+    return { manualCount, orphanedCount };
+  }, [leads]);
 
   const toCallTodayCount = useMemo(() => {
     if (!user) return 0;
@@ -1037,17 +1068,27 @@ export default function DashboardPage() {
               ? activeBatchIdFilter
               : firstTodayBatchId
             : repClaimedBatchId;
-          if (!targetBatchId) return;
 
-          const q = query(
-            collection(db, 'leads'),
-            where('assignedBatchId', '==', targetBatchId),
-            limit(50)
-          );
-          const snap = await withFirestoreNetworkRetry(() => getDocs(q), 1500);
-          if (!isMounted || !snap || snap.empty) return;
-          const fetched: LeadRecord[] = [];
-          snap.forEach((d) => {
+          const [batchSnap, manualLeadsFetched] = await Promise.all([
+            targetBatchId
+              ? withFirestoreNetworkRetry(
+                  () =>
+                    getDocs(
+                      query(
+                        collection(db, 'leads'),
+                        where('assignedBatchId', '==', targetBatchId),
+                        limit(50)
+                      )
+                    ),
+                  1500
+                ).catch(() => null)
+              : Promise.resolve(null),
+            fetchManualLeadsFromFirestore(300),
+          ]);
+
+          if (!isMounted) return;
+          const fetched: LeadRecord[] = [...manualLeadsFetched];
+          batchSnap?.forEach((d) => {
             const record = { id: d.id, ...(d.data() as Omit<LeadRecord, 'id'>) };
             if (!isLegacyMockOrSyntheticLead(record)) {
               fetched.push(record);
@@ -1648,6 +1689,56 @@ export default function DashboardPage() {
                   </div>
                 </div>
               </div>
+
+              {/* Owner Database Recovery Sub-Filter Bar inside All Leads & Attempt History */}
+              {isOwner && statusFilter === 'ALL_LEADS' && (
+                <div
+                  data-testid="all-leads-recovery-subfilter-bar"
+                  className="flex items-center gap-1.5 flex-wrap pt-0.5"
+                >
+                  {(
+                    [
+                      { key: 'ALL', label: 'All Leads', count: null },
+                      {
+                        key: 'MANUAL_ONLY',
+                        label: 'Manual Leads (+ Add Lead)',
+                        count: manualLeadsRecoveryCounts.manualCount,
+                      },
+                      {
+                        key: 'ORPHANED_MANUAL',
+                        label: 'Unbatched / Orphaned Recovery',
+                        count: manualLeadsRecoveryCounts.orphanedCount,
+                      },
+                    ] as {
+                      key: AllLeadsSourceFilter;
+                      label: string;
+                      count: number | null;
+                    }[]
+                  ).map((pill) => {
+                    const active = allLeadsSourceFilter === pill.key;
+                    return (
+                      <button
+                        key={pill.key}
+                        type="button"
+                        data-testid={`all-leads-source-filter-${pill.key}`}
+                        onClick={() => setAllLeadsSourceFilter(pill.key)}
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer flex items-center gap-1.5 ${
+                          active
+                            ? 'bg-emerald-500/15 border-emerald-500/60 text-emerald-800 dark:text-emerald-300 font-semibold'
+                            : 'bg-white dark:bg-[#11141B] border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-white/[0.04]'
+                        }`}
+                      >
+                        <span>{pill.label}</span>
+                        {pill.count !== null && (
+                          <span className="px-1.5 py-0.2 rounded bg-slate-200/80 dark:bg-white/10 font-mono text-[10px] font-bold">
+                            {pill.count}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
 
               {/* Compact Sub-Filter Pills inside the Interested (Owner Queue) tab */}
               {statusFilter === 'INTERESTED' && (
